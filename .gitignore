@@ -1,0 +1,38 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+backend/venv/
+backend/.venv/
+*.db
+*.sqlite
+*.sqlite3
+backend/uploads/
+
+# Environment
+.env
+.env.local
+.env.production
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+npm-debug.log*
+
+# ML large artifacts / raw downloads (keep trained evaluation json and small models if desired)
+datasets/plant_disease_raw/
+trained_models/.keras_cache/
+*.zip
+*.tar.gz
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

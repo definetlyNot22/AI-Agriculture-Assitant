@@ -1,0 +1,12 @@
+{
+  "class_names": [
+    "Potato___Early_blight",
+    "Potato___healthy",
+    "Tomato___Bacterial_spot",
+    "Tomato___Early_blight",
+    "Tomato___Late_blight",
+    "Tomato___healthy"
+  ],
+  "model_version": "mobilenetv2-v1.0",
+  "weights_used": "imagenet"
+}
