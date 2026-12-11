@@ -1,1 +1,0 @@
-# AI-Agriculture-Assitant
