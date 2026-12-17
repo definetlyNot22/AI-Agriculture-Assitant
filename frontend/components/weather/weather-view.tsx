@@ -148,7 +148,15 @@ function WeatherContent() {
               <CloudOff className="size-7" aria-hidden="true" />
             </span>
             <div className="flex flex-col gap-1">
-              <h2 className="text-lg font-bold">Live weather unavailable</h2>
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <h2 className="text-lg font-bold">Live weather unavailable</h2>
+                {data?.provider && data.provider !== 'none' ? (
+                  <Badge tone="neutral">{data.provider}</Badge>
+                ) : null}
+              </div>
+              {data?.location ? (
+                <p className="text-xs text-muted-foreground">Requested location: {data.location}</p>
+              ) : null}
               <p className="max-w-lg text-sm leading-relaxed text-muted-foreground">
                 {data?.error_message ||
                   'Please enter a location above or set your farm location in Profile to retrieve live weather.'}

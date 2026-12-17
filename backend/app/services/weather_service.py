@@ -1,10 +1,17 @@
 """Weather intelligence service integrating legitimate live weather APIs."""
 
 from datetime import datetime, timezone
-from typing import List, Optional
+import logging
+import re
+from typing import Optional
 import httpx
 
 from app.utils.config import get_settings
+
+logger = logging.getLogger("smart_agriculture.weather")
+
+HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
+HTTP_HEADERS = {"User-Agent": "SmartAgricultureAssistant/1.0"}
 
 # WMO Weather interpretation codes for Open-Meteo
 WMO_CODES = {
@@ -32,15 +39,91 @@ WMO_CODES = {
 }
 
 
+def _redact_secrets(text: str) -> str:
+    """Remove any API key or token query parameters from URLs or error text before logging."""
+    if not text:
+        return ""
+    return re.sub(r"(appid|api_key|key|token)=([^&\s]+)", r"\1=[REDACTED]", text, flags=re.IGNORECASE)
+
+
+def _extract_provider_error_detail(response: httpx.Response) -> str:
+    """Extract a concise, safe error description from an upstream HTTP error response."""
+    try:
+        payload = response.json()
+        if isinstance(payload, dict):
+            for key in ("reason", "message", "error", "detail"):
+                val = payload.get(key)
+                if isinstance(val, str) and val.strip():
+                    return _redact_secrets(val.strip())[:240]
+    except Exception:
+        pass
+    raw_text = (response.text or "").strip()
+    return _redact_secrets(raw_text)[:240]
+
+
+def _format_http_status_error(
+    provider_label: str, location: str, exc: httpx.HTTPStatusError
+) -> str:
+    """Translate an upstream HTTPStatusError into an accurate, actionable message."""
+    status_code = exc.response.status_code
+    detail = _extract_provider_error_detail(exc.response)
+    safe_url = _redact_secrets(str(exc.request.url))
+
+    logger.warning(
+        "Weather provider HTTPStatusError: provider=%s status=%s url=%s location=%r detail=%r",
+        provider_label,
+        status_code,
+        safe_url,
+        location,
+        detail,
+    )
+
+    if status_code == 401:
+        if provider_label == "OpenWeatherMap":
+            return (
+                "OpenWeatherMap rejected the API key (HTTP 401). Verify OPENWEATHER_API_KEY "
+                "or switch WEATHER_PROVIDER=open_meteo."
+            )
+        return f"{provider_label} authorization failed (HTTP 401). No fabricated data is shown."
+
+    if status_code == 403:
+        suffix = f": {detail}" if detail else ""
+        return (
+            f"{provider_label} request blocked or forbidden (HTTP 403{suffix}). "
+            "Check outbound network/proxy access or provider credentials. No fabricated data is shown."
+        )
+
+    if status_code == 404:
+        return f"Location '{location}' was not found by {provider_label} (HTTP 404)."
+
+    if status_code == 429:
+        return f"{provider_label} rate limit exceeded (HTTP 429). Please retry shortly."
+
+    if status_code == 400:
+        suffix = f": {detail}" if detail else ""
+        return f"{provider_label} rejected the weather request (HTTP 400{suffix})."
+
+    if status_code >= 500:
+        return (
+            f"{provider_label} is temporarily unavailable (HTTP {status_code}). "
+            "Please try again later. No fabricated data is shown."
+        )
+
+    return (
+        f"Live weather API returned HTTP {status_code} ({provider_label}). "
+        "No fabricated data is shown."
+    )
+
+
 def generate_farming_advisories(
     temp_c: float,
     humidity: float,
     rainfall_mm: float,
     wind_kmh: float,
     forecast_rain_max: float = 0.0,
-) -> List[str]:
+) -> list[str]:
     """Generate practical agronomic advisories from real observed/forecast weather."""
-    advisories: List[str] = []
+    advisories: list[str] = []
 
     if rainfall_mm >= 10.0 or forecast_rain_max >= 15.0:
         advisories.append(
@@ -78,24 +161,42 @@ def generate_farming_advisories(
     return advisories
 
 
-async def _fetch_open_meteo(location: str) -> dict:
-    async with httpx.AsyncClient(timeout=12.0) as client:
+async def _geocode_open_meteo(client: httpx.AsyncClient, location: str) -> Optional[dict]:
+    """Resolve a location string via Open-Meteo geocoding, retrying city part if comma-separated."""
+    candidates = [location]
+    if "," in location:
+        primary_part = location.split(",", 1)[0].strip()
+        if primary_part and primary_part.lower() != location.lower():
+            candidates.append(primary_part)
+
+    for candidate in candidates:
         geo_resp = await client.get(
             "https://geocoding-api.open-meteo.com/v1/search",
-            params={"name": location, "count": 1, "language": "en", "format": "json"},
+            params={"name": candidate, "count": 1, "language": "en", "format": "json"},
         )
         geo_resp.raise_for_status()
         geo_data = geo_resp.json()
         results = geo_data.get("results") or []
-        if not results:
+        if results:
+            return results[0]
+    return None
+
+
+async def _fetch_open_meteo(location: str) -> dict:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=HTTP_HEADERS) as client:
+        place = await _geocode_open_meteo(client, location)
+        if not place:
+            logger.info("Open-Meteo geocoding returned no results for location=%r", location)
             return {
                 "available": False,
-                "provider": "open_meteo",
+                "provider": "Open-Meteo",
                 "location": location,
-                "error_message": f"Location '{location}' could not be resolved by the geocoding service. Try a major city or district name.",
+                "error_message": (
+                    f"Location '{location}' could not be resolved by the geocoding service. "
+                    "Try a major city or district name."
+                ),
             }
 
-        place = results[0]
         lat = float(place["latitude"])
         lon = float(place["longitude"])
         resolved_name = ", ".join(
@@ -158,6 +259,13 @@ async def _fetch_open_meteo(location: str) -> dict:
         forecast_rain_max=max_forecast_rain,
     )
 
+    logger.info(
+        "Fetched live Open-Meteo weather for location=%r resolved=%r temp_c=%.1f",
+        location,
+        resolved_name,
+        temp_c,
+    )
+
     return {
         "available": True,
         "provider": "Open-Meteo",
@@ -177,6 +285,7 @@ async def _fetch_open_meteo(location: str) -> dict:
 
 async def _fetch_openweather(location: str, api_key: str) -> dict:
     if not api_key:
+        logger.warning("OpenWeatherMap requested without OPENWEATHER_API_KEY configured.")
         return {
             "available": False,
             "provider": "OpenWeatherMap",
@@ -187,7 +296,7 @@ async def _fetch_openweather(location: str, api_key: str) -> dict:
             ),
         }
 
-    async with httpx.AsyncClient(timeout=12.0) as client:
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=HTTP_HEADERS) as client:
         cur_resp = await client.get(
             "https://api.openweathermap.org/data/2.5/weather",
             params={"q": location, "appid": api_key, "units": "metric"},
@@ -254,6 +363,13 @@ async def _fetch_openweather(location: str, api_key: str) -> dict:
         forecast_rain_max=max_fc_rain,
     )
 
+    logger.info(
+        "Fetched live OpenWeatherMap weather for location=%r resolved=%r temp_c=%.1f",
+        location,
+        resolved_name,
+        temp_c,
+    )
+
     return {
         "available": True,
         "provider": "OpenWeatherMap",
@@ -275,29 +391,68 @@ async def get_weather_for_location(location: str) -> dict:
     """Fetch live weather from configured provider; never fabricate unavailable weather."""
     settings = get_settings()
     clean_location = (location or "").strip()
+    provider_key = settings.WEATHER_PROVIDER.strip().lower().replace("-", "_")
+
     if not clean_location:
         return {
             "available": False,
-            "provider": settings.WEATHER_PROVIDER,
+            "provider": provider_key or "none",
             "location": "",
             "error_message": "Please enter a city, town, or district name.",
         }
 
+    is_openweather = provider_key in ("openweather", "openweathermap")
+    is_open_meteo = provider_key in ("open_meteo", "openmeteo", "")
+    provider_label = "OpenWeatherMap" if is_openweather else "Open-Meteo" if is_open_meteo else provider_key
+
+    if not is_openweather and not is_open_meteo:
+        logger.error("Unsupported WEATHER_PROVIDER=%r configured.", settings.WEATHER_PROVIDER)
+        return {
+            "available": False,
+            "provider": provider_label,
+            "location": clean_location,
+            "error_message": (
+                f"Unsupported WEATHER_PROVIDER '{settings.WEATHER_PROVIDER}'. "
+                "Use 'open_meteo' or 'openweather'."
+            ),
+        }
+
     try:
-        if settings.WEATHER_PROVIDER == "openweather":
+        if is_openweather:
             return await _fetch_openweather(clean_location, settings.OPENWEATHER_API_KEY)
         return await _fetch_open_meteo(clean_location)
     except httpx.TimeoutException:
+        logger.warning(
+            "Weather provider request timed out: provider=%s location=%r",
+            provider_label,
+            clean_location,
+        )
         return {
             "available": False,
-            "provider": settings.WEATHER_PROVIDER,
+            "provider": provider_label,
             "location": clean_location,
-            "error_message": "Weather service timed out. Please try again in a moment.",
+            "error_message": f"{provider_label} timed out. Please try again in a moment.",
+        }
+    except httpx.HTTPStatusError as exc:
+        return {
+            "available": False,
+            "provider": provider_label,
+            "location": clean_location,
+            "error_message": _format_http_status_error(provider_label, clean_location, exc),
         }
     except httpx.HTTPError as exc:
+        logger.warning(
+            "Weather provider transport error: provider=%s location=%r error=%s",
+            provider_label,
+            clean_location,
+            _redact_secrets(str(exc)),
+        )
         return {
             "available": False,
-            "provider": settings.WEATHER_PROVIDER,
+            "provider": provider_label,
             "location": clean_location,
-            "error_message": f"Live weather API is currently unavailable ({exc.__class__.__name__}). No fabricated data is shown.",
+            "error_message": (
+                f"Unable to reach {provider_label} ({exc.__class__.__name__}). "
+                "No fabricated data is shown."
+            ),
         }

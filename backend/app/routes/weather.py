@@ -16,7 +16,7 @@ router = APIRouter(prefix="/api/weather", tags=["Weather"])
 
 @router.get("", response_model=WeatherResponse)
 async def fetch_weather(
-    location: Optional[str] = Query(default=None, min_length=1, max_length=150),
+    location: Optional[str] = Query(default=None, max_length=150),
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):

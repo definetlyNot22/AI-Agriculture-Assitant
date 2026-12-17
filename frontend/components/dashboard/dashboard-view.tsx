@@ -28,7 +28,11 @@ function DashboardContent() {
     isLoading: dashboardLoading,
     mutate: retryDashboard,
   } = useDashboard()
-  const { data: weather, isLoading: weatherLoading } = useWeather()
+  const {
+    data: weather,
+    error: weatherError,
+    isLoading: weatherLoading,
+  } = useWeather()
   const { data: history } = useHistory()
 
   if (!user) return null
@@ -73,7 +77,12 @@ function DashboardContent() {
 
   return (
     <>
-      <WelcomeHero user={user} weather={weather} weatherLoading={weatherLoading} />
+      <WelcomeHero
+        user={user}
+        weather={weather}
+        weatherLoading={weatherLoading}
+        weatherError={weatherError}
+      />
       <StatCards dashboard={dashboard} user={user} />
       <div className="grid grid-cols-1 gap-6 xl:grid-cols-3">
         <div className="flex flex-col gap-6 xl:col-span-2">

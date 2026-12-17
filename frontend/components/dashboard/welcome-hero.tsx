@@ -8,6 +8,7 @@ interface WelcomeHeroProps {
   user: UserProfile
   weather?: WeatherResponse
   weatherLoading?: boolean
+  weatherError?: unknown
 }
 
 function getGreeting(): string {
@@ -17,7 +18,7 @@ function getGreeting(): string {
   return 'Good evening'
 }
 
-export function WelcomeHero({ user, weather, weatherLoading }: WelcomeHeroProps) {
+export function WelcomeHero({ user, weather, weatherLoading, weatherError }: WelcomeHeroProps) {
   const todayFormatted = new Date().toLocaleDateString('en-US', {
     weekday: 'long',
     day: 'numeric',
@@ -160,12 +161,15 @@ export function WelcomeHero({ user, weather, weatherLoading }: WelcomeHeroProps)
                   <p className="text-sm font-semibold">Live weather unavailable</p>
                   <p className="text-xs text-muted-foreground">
                     {user.location ? `Location: ${user.location}` : 'No farm location configured'}
+                    {weather?.provider && weather.provider !== 'none' ? ` · ${weather.provider}` : ''}
                   </p>
                 </div>
               </div>
               <p className="text-xs leading-relaxed text-muted-foreground">
-                {weather?.error_message ||
-                  'Add your city or district in Profile to fetch real-time forecasts from the weather service.'}
+                {weatherError instanceof Error
+                  ? weatherError.message
+                  : weather?.error_message ||
+                    'Add your city or district in Profile to fetch real-time forecasts from the weather service.'}
               </p>
               <Link
                 href={user.location ? '/weather' : '/profile'}

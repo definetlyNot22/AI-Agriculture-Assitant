@@ -172,3 +172,30 @@ def test_weather_handles_unavailable_gracefully():
     if not body["available"]:
         assert body["error_message"]
         assert body["temperature_c"] is None
+
+
+def test_weather_http_status_error_messages_and_secret_redaction(caplog):
+    import httpx
+    from app.services.weather_service import _format_http_status_error, _redact_secrets
+
+    assert (
+        _redact_secrets("https://api.openweathermap.org/data/2.5/weather?q=Pune&appid=SECRET123")
+        == "https://api.openweathermap.org/data/2.5/weather?q=Pune&appid=[REDACTED]"
+    )
+
+    req_owm = httpx.Request(
+        "GET",
+        "https://api.openweathermap.org/data/2.5/weather?q=Pune&appid=SUPER_SECRET_KEY",
+    )
+    resp_401 = httpx.Response(401, json={"cod": 401, "message": "Invalid API key."}, request=req_owm)
+    err_401 = httpx.HTTPStatusError("401", request=req_owm, response=resp_401)
+    msg_401 = _format_http_status_error("OpenWeatherMap", "Pune", err_401)
+    assert "HTTP 401" in msg_401
+    assert "SUPER_SECRET_KEY" not in msg_401
+    assert "SUPER_SECRET_KEY" not in caplog.text
+
+    req_om = httpx.Request("GET", "https://api.open-meteo.com/v1/forecast?latitude=18.5&longitude=73.8")
+    resp_429 = httpx.Response(429, json={"reason": "Hourly API request limit exceeded."}, request=req_om)
+    err_429 = httpx.HTTPStatusError("429", request=req_om, response=resp_429)
+    msg_429 = _format_http_status_error("Open-Meteo", "Pune", err_429)
+    assert "HTTP 429" in msg_429

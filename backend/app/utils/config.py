@@ -55,7 +55,9 @@ class Settings:
         self.DATABASE_URL: str = os.getenv("DATABASE_URL", default_sqlite)
 
         # Weather API
-        self.WEATHER_PROVIDER: str = os.getenv("WEATHER_PROVIDER", "open_meteo").lower()
+        self.WEATHER_PROVIDER: str = (
+            os.getenv("WEATHER_PROVIDER", "open_meteo").strip().lower().replace("-", "_")
+        )
         self.OPENWEATHER_API_KEY: str = os.getenv("OPENWEATHER_API_KEY", "").strip()
 
         # LLM Chatbot
