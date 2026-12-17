@@ -3,23 +3,48 @@
 import useSWR from 'swr'
 import {
   getDashboard,
-  getMarketPriceHistory,
-  getMarketPrices,
+  getDiseaseReports,
+  getHealth,
+  getHistory,
   getWeather,
 } from '@/lib/api/services'
+import { useAuth } from '@/components/auth/auth-context'
 
 export function useDashboard() {
-  return useSWR('dashboard', getDashboard)
+  const { isAuthenticated, user } = useAuth()
+  return useSWR(
+    isAuthenticated && user ? ['dashboard', user.id] : null,
+    () => getDashboard(),
+  )
 }
 
-export function useWeather() {
-  return useSWR('weather', getWeather)
+export function useHistory() {
+  const { isAuthenticated, user } = useAuth()
+  return useSWR(
+    isAuthenticated && user ? ['history', user.id] : null,
+    () => getHistory(),
+  )
 }
 
-export function useMarketPrices() {
-  return useSWR('market-prices', getMarketPrices)
+export function useWeather(locationOverride?: string) {
+  const { isAuthenticated, user } = useAuth()
+  const targetLocation = (locationOverride ?? user?.location ?? '').trim()
+  return useSWR(
+    isAuthenticated && user ? ['weather', user.id, targetLocation] : null,
+    () => getWeather(targetLocation || undefined),
+  )
 }
 
-export function usePriceHistory(id: string | null) {
-  return useSWR(id ? ['price-history', id] : null, ([, priceId]) => getMarketPriceHistory(priceId))
+export function useDiseaseReports() {
+  const { isAuthenticated, user } = useAuth()
+  return useSWR(
+    isAuthenticated && user ? ['disease-reports', user.id] : null,
+    () => getDiseaseReports(),
+  )
+}
+
+export function useHealth() {
+  return useSWR('backend-health', () => getHealth(), {
+    revalidateOnFocus: false,
+  })
 }

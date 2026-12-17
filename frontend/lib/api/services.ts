@@ -1,88 +1,144 @@
 import type {
-  ChatMessage,
-  CropRecommendationInput,
-  CropRecommendationResult,
-  DashboardData,
-  DiseaseDetectionResult,
+  ChatResponse,
+  CropRecommendRequest,
+  CropRecommendResponse,
+  DashboardResponse,
+  DiseasePredictResponse,
+  DiseaseReportSummary,
   FertilizerInput,
   FertilizerRecommendationResult,
+  HealthResponse,
+  HistoryResponse,
+  LoginRequest,
   MarketPrice,
   PriceHistoryPoint,
-  WeatherData,
+  ProfileUpdateRequest,
+  RegisterRequest,
+  TokenResponse,
+  UserProfile,
+  WeatherResponse,
 } from '@/lib/types'
-import { dashboardData, getPriceHistory, marketPrices, weatherData } from '@/lib/mock/data'
-import {
-  mockChatReply,
-  mockDetectDisease,
-  mockRecommendCrop,
-  mockRecommendFertilizer,
-} from '@/lib/mock/handlers'
-import { USE_MOCK_API, apiRequest, simulateLatency } from './client'
+import { BackendEndpointUnavailableError, apiRequest } from './client'
 
 /**
- * Backend contract. Each function maps 1:1 to an endpoint so a real API can be
- * connected by setting NEXT_PUBLIC_API_BASE_URL — no UI changes required.
+ * Verified FastAPI backend endpoints discovered in backend/app/routes/.
  */
 export const endpoints = {
+  health: '/api/health',
+  auth: {
+    register: '/api/auth/register',
+    login: '/api/auth/login',
+    me: '/api/auth/me',
+    profile: '/api/auth/profile',
+  },
   dashboard: '/api/dashboard',
+  history: '/api/history',
   weather: '/api/weather',
-  cropRecommendation: '/api/crop-recommendation',
-  diseaseDetection: '/api/disease-detection',
-  fertilizerRecommendation: '/api/fertilizer-recommendation',
-  marketPrices: '/api/market-prices',
-  priceHistory: (id: string) => `/api/market-prices/${id}/history`,
+  cropRecommend: '/api/crop/recommend',
+  diseasePredict: '/api/disease/predict',
+  diseaseReports: '/api/disease/reports',
   chat: '/api/chat',
+  // Pending backend endpoints (not yet implemented in FastAPI):
+  fertilizerRecommend: '/api/fertilizer/recommend',
+  marketPrices: '/api/market-prices',
+  marketPriceHistory: (id: string) => `/api/market-prices/${id}/history`,
 } as const
 
-export async function getDashboard(): Promise<DashboardData> {
-  if (USE_MOCK_API) return simulateLatency(dashboardData, 400)
-  return apiRequest(endpoints.dashboard)
+export async function getHealth(): Promise<HealthResponse> {
+  return apiRequest<HealthResponse>(endpoints.health, { skipAuth: true })
 }
 
-export async function getWeather(): Promise<WeatherData> {
-  if (USE_MOCK_API) return simulateLatency(weatherData, 400)
-  return apiRequest(endpoints.weather)
+export async function registerUser(payload: RegisterRequest): Promise<TokenResponse> {
+  return apiRequest<TokenResponse>(endpoints.auth.register, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    skipAuth: true,
+  })
 }
 
-export async function recommendCrop(input: CropRecommendationInput): Promise<CropRecommendationResult> {
-  if (USE_MOCK_API) return simulateLatency(mockRecommendCrop(input), 1200)
-  return apiRequest(endpoints.cropRecommendation, { method: 'POST', body: JSON.stringify(input) })
+export async function loginUser(payload: LoginRequest): Promise<TokenResponse> {
+  return apiRequest<TokenResponse>(endpoints.auth.login, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+    skipAuth: true,
+  })
 }
 
-export async function detectDisease(image: File): Promise<DiseaseDetectionResult> {
-  if (USE_MOCK_API) return simulateLatency(mockDetectDisease(image.name), 2200)
+export async function getMyProfile(): Promise<UserProfile> {
+  return apiRequest<UserProfile>(endpoints.auth.me)
+}
+
+export async function updateMyProfile(payload: ProfileUpdateRequest): Promise<UserProfile> {
+  return apiRequest<UserProfile>(endpoints.auth.profile, {
+    method: 'PUT',
+    body: JSON.stringify(payload),
+  })
+}
+
+export async function getDashboard(): Promise<DashboardResponse> {
+  return apiRequest<DashboardResponse>(endpoints.dashboard)
+}
+
+export async function getHistory(): Promise<HistoryResponse> {
+  return apiRequest<HistoryResponse>(endpoints.history)
+}
+
+export async function getWeather(location?: string): Promise<WeatherResponse> {
+  const cleanLocation = location?.trim()
+  const query = cleanLocation ? `?location=${encodeURIComponent(cleanLocation)}` : ''
+  return apiRequest<WeatherResponse>(`${endpoints.weather}${query}`)
+}
+
+export async function recommendCrop(input: CropRecommendRequest): Promise<CropRecommendResponse> {
+  return apiRequest<CropRecommendResponse>(endpoints.cropRecommend, {
+    method: 'POST',
+    body: JSON.stringify(input),
+  })
+}
+
+export async function detectDisease(file: File): Promise<DiseasePredictResponse> {
   const body = new FormData()
-  body.append('image', image)
-  return apiRequest(endpoints.diseaseDetection, { method: 'POST', body })
+  body.append('file', file)
+  return apiRequest<DiseasePredictResponse>(endpoints.diseasePredict, {
+    method: 'POST',
+    body,
+  })
 }
 
-export async function recommendFertilizer(input: FertilizerInput): Promise<FertilizerRecommendationResult> {
-  if (USE_MOCK_API) return simulateLatency(mockRecommendFertilizer(input), 1000)
-  return apiRequest(endpoints.fertilizerRecommendation, { method: 'POST', body: JSON.stringify(input) })
+export async function getDiseaseReports(): Promise<DiseaseReportSummary[]> {
+  return apiRequest<DiseaseReportSummary[]>(endpoints.diseaseReports)
+}
+
+export async function sendChatMessage(message: string): Promise<ChatResponse> {
+  return apiRequest<ChatResponse>(endpoints.chat, {
+    method: 'POST',
+    body: JSON.stringify({ message }),
+  })
+}
+
+// ---------------------------------------------------------------------------
+// Pending backend modules — intentionally throw instead of returning fake data
+// ---------------------------------------------------------------------------
+
+export async function recommendFertilizer(
+  _input: FertilizerInput,
+): Promise<FertilizerRecommendationResult> {
+  throw new BackendEndpointUnavailableError(
+    endpoints.fertilizerRecommend,
+    'The Fertilizer Recommendation API (/api/fertilizer/recommend) is not yet implemented on the backend.',
+  )
 }
 
 export async function getMarketPrices(): Promise<MarketPrice[]> {
-  if (USE_MOCK_API) return simulateLatency(marketPrices, 400)
-  return apiRequest(endpoints.marketPrices)
+  throw new BackendEndpointUnavailableError(
+    endpoints.marketPrices,
+    'The Market Prices API (/api/market-prices) is not yet implemented on the backend.',
+  )
 }
 
 export async function getMarketPriceHistory(id: string): Promise<PriceHistoryPoint[]> {
-  if (USE_MOCK_API) return simulateLatency(getPriceHistory(id), 250)
-  return apiRequest(endpoints.priceHistory(id))
-}
-
-export async function sendChatMessage(history: ChatMessage[]): Promise<ChatMessage> {
-  if (USE_MOCK_API) {
-    const last = history[history.length - 1]
-    return simulateLatency(
-      {
-        id: crypto.randomUUID(),
-        role: 'assistant',
-        content: mockChatReply(last?.content ?? ''),
-        createdAt: new Date().toISOString(),
-      },
-      1100,
-    )
-  }
-  return apiRequest(endpoints.chat, { method: 'POST', body: JSON.stringify({ messages: history }) })
+  throw new BackendEndpointUnavailableError(
+    endpoints.marketPriceHistory(id),
+    'The Market Price History API (/api/market-prices/{id}/history) is not yet implemented on the backend.',
+  )
 }

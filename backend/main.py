@@ -28,12 +28,21 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+cors_origins = list(
+    dict.fromkeys(
+        [
+            "http://localhost:5173",
+            "http://localhost:3000",
+            "http://127.0.0.1:3000",
+            "https://smart-agriculture-assistant-woad.vercel.app",
+            *settings.CORS_ORIGINS,
+        ]
+    )
+)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "http://localhost:5173",
-        "https://smart-agriculture-assistant-woad.vercel.app"
-    ],
+    allow_origins=cors_origins,
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

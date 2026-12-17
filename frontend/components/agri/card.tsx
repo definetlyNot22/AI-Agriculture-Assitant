@@ -4,7 +4,7 @@ export function Card({ className, ...props }: React.ComponentProps<'section'>) {
   return (
     <section
       className={cn(
-        'rounded-2xl border border-border bg-card text-card-foreground shadow-[0_1px_2px_rgba(16,40,24,0.04),0_4px_16px_-6px_rgba(16,40,24,0.08)]',
+        'rounded-2xl border border-border bg-card text-card-foreground shadow-[0_1px_2px_rgba(16,40,24,0.04),0_4px_16px_-6px_rgba(16,40,24,0.08)] transition-colors duration-200 dark:shadow-[0_1px_2px_rgba(0,0,0,0.35),0_8px_24px_-8px_rgba(0,0,0,0.45)]',
         className,
       )}
       {...props}

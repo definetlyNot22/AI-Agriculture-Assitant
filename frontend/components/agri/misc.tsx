@@ -18,6 +18,17 @@ export const weatherLabels: Record<WeatherCondition, string> = {
   storm: 'Thunderstorm',
 }
 
+export function mapConditionText(conditionText?: string | null): WeatherCondition {
+  const lower = (conditionText ?? '').toLowerCase()
+  if (lower.includes('thunder') || lower.includes('storm') || lower.includes('hail')) return 'storm'
+  if (lower.includes('rain') || lower.includes('drizzle') || lower.includes('shower')) return 'rain'
+  if (lower.includes('overcast') || lower.includes('fog') || lower.includes('cloud')) {
+    return lower.includes('partly') || lower.includes('mainly') ? 'partly-cloudy' : 'cloudy'
+  }
+  if (lower.includes('clear') || lower.includes('sun')) return 'sunny'
+  return 'partly-cloudy'
+}
+
 export function WeatherIcon({ condition, ...props }: { condition: WeatherCondition } & LucideProps) {
   const Icon = weatherIcons[condition]
   return <Icon aria-label={weatherLabels[condition]} {...props} />

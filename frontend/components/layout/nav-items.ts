@@ -6,6 +6,7 @@ import {
   ScanLine,
   Sprout,
   TrendingUp,
+  UserCog,
 } from 'lucide-react'
 
 export const navItems = [
@@ -16,4 +17,5 @@ export const navItems = [
   { href: '/assistant', label: 'AI Assistant', icon: Bot },
   { href: '/fertilizer', label: 'Fertilizer Advisor', icon: FlaskConical },
   { href: '/market-prices', label: 'Market Prices', icon: TrendingUp },
+  { href: '/profile', label: 'Profile & Settings', icon: UserCog },
 ] as const

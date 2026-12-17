@@ -1,87 +1,148 @@
 'use client'
 
-import { useState } from 'react'
-import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
-import { BarChart3 } from 'lucide-react'
-import type { YieldPoint } from '@/lib/types'
+import Link from 'next/link'
+import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
+import { BarChart3, ScanLine, Sprout } from 'lucide-react'
+import type { CropDistributionItem, DiseaseDistributionItem } from '@/lib/types'
 import { Card, CardBody, CardHeader } from '@/components/agri/card'
-import { cn } from '@/lib/utils'
 
-const series = [
-  { key: 'wheat', label: 'Wheat', color: 'var(--chart-1)' },
-  { key: 'rice', label: 'Rice', color: 'var(--chart-3)' },
-  { key: 'maize', label: 'Maize', color: 'var(--chart-2)' },
-] as const
+interface AnalyticsChartsProps {
+  cropBreakdown: CropDistributionItem[]
+  diseaseBreakdown: DiseaseDistributionItem[]
+}
 
-type SeriesKey = (typeof series)[number]['key']
-
-export function YieldChart({ data }: { data: YieldPoint[] }) {
-  const [visible, setVisible] = useState<Record<SeriesKey, boolean>>({ wheat: true, rice: true, maize: true })
-
+export function YieldChart({ cropBreakdown, diseaseBreakdown }: AnalyticsChartsProps) {
   return (
-    <Card className="flex flex-col">
-      <CardHeader
-        title="Yield trend"
-        description="Tonnes per acre, last 6 months"
-        icon={<BarChart3 className="size-5" aria-hidden="true" />}
-        action={
-          <div className="flex flex-wrap justify-end gap-1.5" role="group" aria-label="Toggle crops">
-            {series.map((s) => (
-              <button
-                key={s.key}
-                type="button"
-                aria-pressed={visible[s.key]}
-                onClick={() => setVisible((v) => ({ ...v, [s.key]: !v[s.key] }))}
-                className={cn(
-                  'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors',
-                  visible[s.key] ? 'border-border bg-card text-foreground' : 'border-transparent bg-muted text-muted-foreground',
-                )}
-              >
-                <span className="size-2 rounded-full" style={{ background: visible[s.key] ? s.color : 'var(--muted-foreground)' }} aria-hidden="true" />
-                {s.label}
-              </button>
-            ))}
-          </div>
-        }
-      />
-      <CardBody className="h-72 pt-4">
-        <ResponsiveContainer width="100%" height="100%">
-          <AreaChart data={data} margin={{ left: -20, right: 8, top: 8 }}>
-            <defs>
-              {series.map((s) => (
-                <linearGradient key={s.key} id={`fill-${s.key}`} x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={s.color} stopOpacity={0.25} />
-                  <stop offset="100%" stopColor={s.color} stopOpacity={0} />
-                </linearGradient>
-              ))}
-            </defs>
-            <CartesianGrid vertical={false} stroke="var(--border)" strokeDasharray="4 4" />
-            <XAxis dataKey="month" tickLine={false} axisLine={false} tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }} />
-            <YAxis tickLine={false} axisLine={false} tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }} />
-            <Tooltip
-              contentStyle={{
-                background: 'var(--card)',
-                border: '1px solid var(--border)',
-                borderRadius: 12,
-                fontSize: 12,
-              }}
+    <div className="grid grid-cols-1 gap-6 md:grid-cols-2">
+      <Card className="flex flex-col">
+        <CardHeader
+          title="Crop recommendations"
+          description="Frequency by predicted crop"
+          icon={<Sprout className="size-5" aria-hidden="true" />}
+        />
+        <CardBody className="flex-1 pt-4">
+          {cropBreakdown.length === 0 ? (
+            <EmptyChartState
+              message="No crop recommendations recorded yet."
+              href="/crop-recommendation"
+              cta="Run soil check"
             />
-            {series.map((s) =>
-              visible[s.key] ? (
-                <Area
-                  key={s.key}
-                  type="monotone"
-                  dataKey={s.key}
-                  name={s.label}
-                  stroke={s.color}
-                  strokeWidth={2.5}
-                  fill={`url(#fill-${s.key})`}
-                />
-              ) : null,
-            )}
-          </AreaChart>
-        </ResponsiveContainer>
-      </CardBody>
-    </Card>
+          ) : (
+            <div className="h-64">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={cropBreakdown} margin={{ left: -20, right: 8, top: 8 }}>
+                  <CartesianGrid vertical={false} stroke="var(--border)" strokeDasharray="4 4" />
+                  <XAxis
+                    dataKey="crop"
+                    tickLine={false}
+                    axisLine={false}
+                    tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }}
+                  />
+                  <YAxis
+                    allowDecimals={false}
+                    tickLine={false}
+                    axisLine={false}
+                    tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }}
+                  />
+                  <Tooltip
+                    cursor={{ fill: 'var(--muted)' }}
+                    contentStyle={{
+                      background: 'var(--popover)',
+                      color: 'var(--popover-foreground)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 12,
+                      fontSize: 12,
+                    }}
+                  />
+                  <Bar dataKey="count" name="Runs" fill="var(--chart-1)" radius={[6, 6, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </CardBody>
+      </Card>
+
+      <Card className="flex flex-col">
+        <CardHeader
+          title="Disease scan breakdown"
+          description="Conditions detected across your leaf scans"
+          icon={<BarChart3 className="size-5" aria-hidden="true" />}
+        />
+        <CardBody className="flex-1 pt-4">
+          {diseaseBreakdown.length === 0 ? (
+            <EmptyChartState
+              message="No leaf disease scans recorded yet."
+              href="/disease-detection"
+              cta="Scan a leaf"
+              icon="scan"
+            />
+          ) : (
+            <div className="h-64">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart
+                  data={diseaseBreakdown}
+                  layout="vertical"
+                  margin={{ left: 8, right: 16, top: 8 }}
+                >
+                  <CartesianGrid horizontal={false} stroke="var(--border)" strokeDasharray="4 4" />
+                  <XAxis
+                    type="number"
+                    allowDecimals={false}
+                    tickLine={false}
+                    axisLine={false}
+                    tick={{ fill: 'var(--muted-foreground)', fontSize: 12 }}
+                  />
+                  <YAxis
+                    type="category"
+                    dataKey="label"
+                    width={120}
+                    tickLine={false}
+                    axisLine={false}
+                    tick={{ fill: 'var(--muted-foreground)', fontSize: 11 }}
+                  />
+                  <Tooltip
+                    cursor={{ fill: 'var(--muted)' }}
+                    contentStyle={{
+                      background: 'var(--popover)',
+                      color: 'var(--popover-foreground)',
+                      border: '1px solid var(--border)',
+                      borderRadius: 12,
+                      fontSize: 12,
+                    }}
+                  />
+                  <Bar dataKey="count" name="Scans" fill="var(--chart-3)" radius={[0, 6, 6, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          )}
+        </CardBody>
+      </Card>
+    </div>
+  )
+}
+
+function EmptyChartState({
+  message,
+  href,
+  cta,
+  icon = 'sprout',
+}: {
+  message: string
+  href: string
+  cta: string
+  icon?: 'sprout' | 'scan'
+}) {
+  const Icon = icon === 'scan' ? ScanLine : Sprout
+  return (
+    <div className="flex h-64 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-border bg-muted/40 p-6 text-center">
+      <Icon className="size-6 text-muted-foreground" aria-hidden="true" />
+      <p className="text-sm text-muted-foreground">{message}</p>
+      <Link
+        href={href}
+        className="inline-flex h-9 items-center rounded-lg bg-secondary px-3 text-xs font-semibold text-secondary-foreground transition-colors hover:bg-secondary/80"
+      >
+        {cta}
+      </Link>
+    </div>
   )
 }
