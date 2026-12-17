@@ -1,9 +1,16 @@
-"""Weather intelligence service integrating legitimate live weather APIs."""
+"""Weather intelligence service integrating legitimate live weather APIs with caching,
+request deduplication, and bounded HTTP 429 backoff."""
 
+import asyncio
+from copy import deepcopy
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import logging
+import random
 import re
-from typing import Optional
+import threading
+import time
+from typing import Dict, Optional, Tuple
 import httpx
 
 from app.utils.config import get_settings
@@ -12,6 +19,18 @@ logger = logging.getLogger("smart_agriculture.weather")
 
 HTTP_TIMEOUT = httpx.Timeout(connect=5.0, read=10.0, write=5.0, pool=5.0)
 HTTP_HEADERS = {"User-Agent": "SmartAgricultureAssistant/1.0"}
+
+GEOCODE_CACHE_TTL_SECONDS = 86400  # 24 hours
+DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+MAX_RATE_LIMIT_COOLDOWN_SECONDS = 300.0
+MAX_INLINE_BACKOFF_WAIT_SECONDS = 5.0
+
+# Thread-safe in-memory caches and cooldown tracking
+_state_lock = threading.Lock()
+_weather_cache: Dict[str, Tuple[float, dict]] = {}  # cache_key -> (stored_monotonic_ts, payload)
+_geocode_cache: Dict[str, Tuple[float, dict]] = {}  # norm_location -> (stored_monotonic_ts, place)
+_rate_limit_until: Dict[str, float] = {}  # provider_key -> monotonic deadline
+_in_flight_requests: Dict[Tuple[int, str], asyncio.Task] = {}
 
 # WMO Weather interpretation codes for Open-Meteo
 WMO_CODES = {
@@ -37,6 +56,153 @@ WMO_CODES = {
     96: "Thunderstorm with hail",
     99: "Thunderstorm with heavy hail",
 }
+
+
+class RateLimitExceededError(Exception):
+    """Raised internally when a weather provider returns HTTP 429 or is in cooldown."""
+
+    def __init__(self, provider_label: str, retry_after_seconds: float, message: str) -> None:
+        super().__init__(message)
+        self.provider_label = provider_label
+        self.retry_after_seconds = retry_after_seconds
+
+
+def clear_weather_cache() -> None:
+    """Clear all weather, geocode, and cooldown state (primarily for tests)."""
+    with _state_lock:
+        _weather_cache.clear()
+        _geocode_cache.clear()
+        _rate_limit_until.clear()
+        _in_flight_requests.clear()
+
+
+def _parse_coordinates(location: str) -> Optional[Tuple[float, float]]:
+    """Parse 'lat, lon' coordinate strings if valid."""
+    match = re.match(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$", location)
+    if not match:
+        return None
+    lat = float(match.group(1))
+    lon = float(match.group(2))
+    if -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+        return lat, lon
+    return None
+
+
+def _normalize_location_key(location: str) -> str:
+    """Normalize location strings or coordinates to a canonical lowercase cache key."""
+    coords = _parse_coordinates(location)
+    if coords is not None:
+        return f"coord:{coords[0]:.3f},{coords[1]:.3f}"
+    collapsed = re.sub(r"\s+", " ", location.strip().lower())
+    return re.sub(r"\s*,\s*", ", ", collapsed)
+
+
+def _coord_cache_key(lat: float, lon: float) -> str:
+    return f"coord:{lat:.3f},{lon:.3f}"
+
+
+def _format_age(age_seconds: int) -> str:
+    if age_seconds < 60:
+        return f"{age_seconds}s"
+    minutes = max(1, round(age_seconds / 60))
+    if minutes < 60:
+        return f"{minutes} min"
+    hours = round(minutes / 60, 1)
+    return f"{hours} hr"
+
+
+def _get_cached_weather(
+    keys: list[str], ttl_seconds: int, stale_max_age_seconds: int
+) -> Optional[Tuple[dict, bool, int]]:
+    """Look up a cached weather entry across candidate keys.
+
+    Returns (payload_copy, is_stale, age_seconds) or None if missing/expired past stale window.
+    """
+    now = time.monotonic()
+    with _state_lock:
+        best_stale: Optional[Tuple[dict, int]] = None
+        for key in keys:
+            entry = _weather_cache.get(key)
+            if not entry:
+                continue
+            stored_ts, payload = entry
+            age = max(0, int(now - stored_ts))
+            if age <= ttl_seconds:
+                return deepcopy(payload), False, age
+            if age <= stale_max_age_seconds:
+                if best_stale is None or age < best_stale[1]:
+                    best_stale = (payload, age)
+        if best_stale is not None:
+            return deepcopy(best_stale[0]), True, best_stale[1]
+    return None
+
+
+def _store_cached_weather(keys: list[str], payload: dict) -> None:
+    now = time.monotonic()
+    stored = deepcopy(payload)
+    with _state_lock:
+        for key in keys:
+            if key:
+                _weather_cache[key] = (now, stored)
+
+
+def _get_cached_geocode(norm_loc: str) -> Optional[dict]:
+    now = time.monotonic()
+    with _state_lock:
+        entry = _geocode_cache.get(norm_loc)
+        if not entry:
+            return None
+        stored_ts, place = entry
+        if (now - stored_ts) <= GEOCODE_CACHE_TTL_SECONDS:
+            return deepcopy(place)
+        _geocode_cache.pop(norm_loc, None)
+    return None
+
+
+def _store_cached_geocode(norm_loc: str, place: dict) -> None:
+    now = time.monotonic()
+    with _state_lock:
+        _geocode_cache[norm_loc] = (now, deepcopy(place))
+
+
+def _get_rate_limit_remaining(provider_key: str) -> float:
+    now = time.monotonic()
+    with _state_lock:
+        until = _rate_limit_until.get(provider_key, 0.0)
+        if until > now:
+            return until - now
+        _rate_limit_until.pop(provider_key, None)
+    return 0.0
+
+
+def _set_rate_limit_cooldown(provider_key: str, seconds: float) -> float:
+    clamped = min(MAX_RATE_LIMIT_COOLDOWN_SECONDS, max(15.0, float(seconds)))
+    deadline = time.monotonic() + clamped
+    with _state_lock:
+        existing = _rate_limit_until.get(provider_key, 0.0)
+        if deadline > existing:
+            _rate_limit_until[provider_key] = deadline
+    return clamped
+
+
+def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        delta = (dt - datetime.now(timezone.utc)).total_seconds()
+        return max(0.0, delta)
+    except Exception:
+        return None
 
 
 def _redact_secrets(text: str) -> str:
@@ -115,6 +281,72 @@ def _format_http_status_error(
     )
 
 
+async def _get_with_rate_limit_backoff(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    params: dict,
+    provider_key: str,
+    provider_label: str,
+    location: str,
+    max_retries: int = 1,
+) -> httpx.Response:
+    """Execute GET with bounded exponential backoff on HTTP 429 respecting Retry-After."""
+    for attempt in range(max_retries + 1):
+        resp = await client.get(url, params=params)
+        if resp.status_code != 429:
+            return resp
+
+        retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+        detail = _extract_provider_error_detail(resp)
+        safe_url = _redact_secrets(str(resp.request.url))
+
+        # Only do a short inline backoff if Retry-After is absent or very small;
+        # otherwise enter cooldown immediately instead of hammering the rate-limited provider.
+        if attempt < max_retries and (retry_after is None or retry_after <= MAX_INLINE_BACKOFF_WAIT_SECONDS):
+            backoff = (
+                retry_after
+                if retry_after is not None
+                else (1.5 * (2**attempt)) + random.uniform(0.1, 0.5)
+            )
+            if backoff <= MAX_INLINE_BACKOFF_WAIT_SECONDS:
+                logger.warning(
+                    "HTTP 429 from %s (%s) for location=%r; backing off %.2fs before retry (detail=%r)",
+                    provider_label,
+                    safe_url,
+                    location,
+                    backoff,
+                    detail,
+                )
+                await asyncio.sleep(backoff)
+                continue
+
+        cooldown = _set_rate_limit_cooldown(
+            provider_key,
+            retry_after if retry_after is not None else DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
+        )
+        logger.warning(
+            "Rate limit exceeded on %s (%s) for location=%r; entering %.0fs cooldown (Retry-After=%r, detail=%r)",
+            provider_label,
+            safe_url,
+            location,
+            cooldown,
+            resp.headers.get("Retry-After"),
+            detail,
+        )
+        raise RateLimitExceededError(
+            provider_label,
+            cooldown,
+            f"{provider_label} rate limit exceeded (HTTP 429). Retry after ~{int(round(cooldown))}s.",
+        )
+
+    raise RateLimitExceededError(
+        provider_label,
+        DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
+        f"{provider_label} rate limit exceeded (HTTP 429).",
+    )
+
+
 def generate_farming_advisories(
     temp_c: float,
     humidity: float,
@@ -161,8 +393,22 @@ def generate_farming_advisories(
     return advisories
 
 
-async def _geocode_open_meteo(client: httpx.AsyncClient, location: str) -> Optional[dict]:
-    """Resolve a location string via Open-Meteo geocoding, retrying city part if comma-separated."""
+async def _geocode_open_meteo(
+    client: httpx.AsyncClient, location: str, norm_loc: str
+) -> Optional[dict]:
+    """Resolve a location string via Open-Meteo geocoding with 24h cache and comma fallback."""
+    coords = _parse_coordinates(location)
+    if coords is not None:
+        return {
+            "name": f"{coords[0]:.3f}, {coords[1]:.3f}",
+            "latitude": coords[0],
+            "longitude": coords[1],
+        }
+
+    cached_place = _get_cached_geocode(norm_loc)
+    if cached_place is not None:
+        return cached_place
+
     candidates = [location]
     if "," in location:
         primary_part = location.split(",", 1)[0].strip()
@@ -170,40 +416,71 @@ async def _geocode_open_meteo(client: httpx.AsyncClient, location: str) -> Optio
             candidates.append(primary_part)
 
     for candidate in candidates:
-        geo_resp = await client.get(
+        geo_resp = await _get_with_rate_limit_backoff(
+            client,
             "https://geocoding-api.open-meteo.com/v1/search",
             params={"name": candidate, "count": 1, "language": "en", "format": "json"},
+            provider_key="open_meteo",
+            provider_label="Open-Meteo",
+            location=location,
         )
         geo_resp.raise_for_status()
         geo_data = geo_resp.json()
         results = geo_data.get("results") or []
         if results:
+            _store_cached_geocode(norm_loc, results[0])
             return results[0]
     return None
 
 
-async def _fetch_open_meteo(location: str) -> dict:
+async def _fetch_open_meteo(
+    location: str,
+    norm_loc: str,
+    ttl_seconds: int,
+    stale_max_age_seconds: int,
+) -> Tuple[dict, list[str]]:
     async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=HTTP_HEADERS) as client:
-        place = await _geocode_open_meteo(client, location)
+        place = await _geocode_open_meteo(client, location, norm_loc)
         if not place:
             logger.info("Open-Meteo geocoding returned no results for location=%r", location)
-            return {
-                "available": False,
-                "provider": "Open-Meteo",
-                "location": location,
-                "error_message": (
-                    f"Location '{location}' could not be resolved by the geocoding service. "
-                    "Try a major city or district name."
-                ),
-            }
+            return (
+                {
+                    "available": False,
+                    "provider": "Open-Meteo",
+                    "location": location,
+                    "error_message": (
+                        f"Location '{location}' could not be resolved by the geocoding service. "
+                        "Try a major city or district name."
+                    ),
+                },
+                [],
+            )
 
         lat = float(place["latitude"])
         lon = float(place["longitude"])
         resolved_name = ", ".join(
             [p for p in [place.get("name"), place.get("admin1"), place.get("country")] if p]
-        )
+        ) or location
 
-        weather_resp = await client.get(
+        coord_key = f"open_meteo:{_coord_cache_key(lat, lon)}"
+        resolved_key = f"open_meteo:{_normalize_location_key(resolved_name)}"
+        input_key = f"open_meteo:{norm_loc}"
+
+        # Reuse coordinate-level cache if another query alias already fetched this location
+        coord_cached = _get_cached_weather(
+            [coord_key, resolved_key], ttl_seconds, stale_max_age_seconds
+        )
+        if coord_cached is not None and not coord_cached[1]:
+            payload, _, age = coord_cached
+            payload["cached"] = True
+            payload["is_stale"] = False
+            payload["cache_age_seconds"] = age
+            payload["notice"] = f"Cached weather data ({_format_age(age)} old)."
+            _store_cached_weather([input_key], payload)
+            return payload, []
+
+        weather_resp = await _get_with_rate_limit_backoff(
+            client,
             "https://api.open-meteo.com/v1/forecast",
             params={
                 "latitude": lat,
@@ -213,6 +490,9 @@ async def _fetch_open_meteo(location: str) -> dict:
                 "forecast_days": 5,
                 "timezone": "auto",
             },
+            provider_key="open_meteo",
+            provider_label="Open-Meteo",
+            location=location,
         )
         weather_resp.raise_for_status()
         w = weather_resp.json()
@@ -266,10 +546,10 @@ async def _fetch_open_meteo(location: str) -> dict:
         temp_c,
     )
 
-    return {
+    payload = {
         "available": True,
         "provider": "Open-Meteo",
-        "location": resolved_name or location,
+        "location": resolved_name,
         "latitude": lat,
         "longitude": lon,
         "temperature_c": round(temp_c, 1),
@@ -280,40 +560,60 @@ async def _fetch_open_meteo(location: str) -> dict:
         "forecast": forecast_days,
         "advisories": advisories,
         "fetched_at": datetime.now(timezone.utc),
+        "cached": False,
+        "is_stale": False,
+        "cache_age_seconds": 0,
+        "notice": None,
     }
+    cache_keys = list(dict.fromkeys([input_key, coord_key, resolved_key]))
+    return payload, cache_keys
 
 
-async def _fetch_openweather(location: str, api_key: str) -> dict:
+async def _fetch_openweather(location: str, norm_loc: str, api_key: str) -> Tuple[dict, list[str]]:
     if not api_key:
         logger.warning("OpenWeatherMap requested without OPENWEATHER_API_KEY configured.")
-        return {
-            "available": False,
-            "provider": "OpenWeatherMap",
-            "location": location,
-            "error_message": (
-                "OPENWEATHER_API_KEY is not configured. Set OPENWEATHER_API_KEY in .env "
-                "or switch WEATHER_PROVIDER=open_meteo."
-            ),
-        }
-
-    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=HTTP_HEADERS) as client:
-        cur_resp = await client.get(
-            "https://api.openweathermap.org/data/2.5/weather",
-            params={"q": location, "appid": api_key, "units": "metric"},
-        )
-        if cur_resp.status_code == 404:
-            return {
+        return (
+            {
                 "available": False,
                 "provider": "OpenWeatherMap",
                 "location": location,
-                "error_message": f"Location '{location}' was not found by OpenWeatherMap.",
-            }
+                "error_message": (
+                    "OPENWEATHER_API_KEY is not configured. Set OPENWEATHER_API_KEY in .env "
+                    "or switch WEATHER_PROVIDER=open_meteo."
+                ),
+            },
+            [],
+        )
+
+    async with httpx.AsyncClient(timeout=HTTP_TIMEOUT, headers=HTTP_HEADERS) as client:
+        cur_resp = await _get_with_rate_limit_backoff(
+            client,
+            "https://api.openweathermap.org/data/2.5/weather",
+            params={"q": location, "appid": api_key, "units": "metric"},
+            provider_key="openweather",
+            provider_label="OpenWeatherMap",
+            location=location,
+        )
+        if cur_resp.status_code == 404:
+            return (
+                {
+                    "available": False,
+                    "provider": "OpenWeatherMap",
+                    "location": location,
+                    "error_message": f"Location '{location}' was not found by OpenWeatherMap.",
+                },
+                [],
+            )
         cur_resp.raise_for_status()
         cur = cur_resp.json()
 
-        fc_resp = await client.get(
+        fc_resp = await _get_with_rate_limit_backoff(
+            client,
             "https://api.openweathermap.org/data/2.5/forecast",
             params={"q": location, "appid": api_key, "units": "metric"},
+            provider_key="openweather",
+            provider_label="OpenWeatherMap",
+            location=location,
         )
         fc_resp.raise_for_status()
         fc = fc_resp.json()
@@ -370,7 +670,7 @@ async def _fetch_openweather(location: str, api_key: str) -> dict:
         temp_c,
     )
 
-    return {
+    payload = {
         "available": True,
         "provider": "OpenWeatherMap",
         "location": resolved_name,
@@ -384,26 +684,157 @@ async def _fetch_openweather(location: str, api_key: str) -> dict:
         "forecast": forecast_days,
         "advisories": advisories,
         "fetched_at": datetime.now(timezone.utc),
+        "cached": False,
+        "is_stale": False,
+        "cache_age_seconds": 0,
+        "notice": None,
+    }
+    keys = [f"openweather:{norm_loc}", f"openweather:{_normalize_location_key(resolved_name)}"]
+    if lat is not None and lon is not None:
+        keys.append(f"openweather:{_coord_cache_key(float(lat), float(lon))}")
+    return payload, list(dict.fromkeys(keys))
+
+
+def _stale_fallback_or_error(
+    candidate_keys: list[str],
+    ttl_seconds: int,
+    stale_max_age_seconds: int,
+    provider_label: str,
+    location: str,
+    reason_message: str,
+) -> dict:
+    """Return stale cached weather (clearly marked) if available, otherwise an honest error."""
+    cached = _get_cached_weather(candidate_keys, ttl_seconds, stale_max_age_seconds)
+    if cached is not None:
+        payload, _, age = cached
+        payload["cached"] = True
+        payload["is_stale"] = True
+        payload["cache_age_seconds"] = age
+        payload["notice"] = (
+            f"Fresh weather data is temporarily unavailable ({reason_message}). "
+            f"Showing cached forecast from {_format_age(age)} ago."
+        )
+        return payload
+    return {
+        "available": False,
+        "provider": provider_label,
+        "location": location,
+        "error_message": reason_message,
     }
 
 
+async def _execute_weather_fetch(
+    clean_location: str,
+    norm_loc: str,
+    provider_key: str,
+    provider_label: str,
+    is_openweather: bool,
+    ttl_seconds: int,
+    stale_max_age_seconds: int,
+    openweather_api_key: str,
+) -> dict:
+    candidate_keys = [f"{provider_key}:{norm_loc}"]
+    cached_place = _get_cached_geocode(norm_loc) if not is_openweather else None
+    if cached_place and "latitude" in cached_place and "longitude" in cached_place:
+        candidate_keys.append(
+            f"{provider_key}:{_coord_cache_key(float(cached_place['latitude']), float(cached_place['longitude']))}"
+        )
+
+    cooldown_remaining = _get_rate_limit_remaining(provider_key)
+    if cooldown_remaining > 0:
+        reason = (
+            f"{provider_label} rate limit cooldown active. "
+            f"Fresh updates resume in ~{int(round(cooldown_remaining))}s."
+        )
+        return _stale_fallback_or_error(
+            candidate_keys,
+            ttl_seconds,
+            stale_max_age_seconds,
+            provider_label,
+            clean_location,
+            reason,
+        )
+
+    try:
+        if is_openweather:
+            payload, store_keys = await _fetch_openweather(
+                clean_location, norm_loc, openweather_api_key
+            )
+        else:
+            payload, store_keys = await _fetch_open_meteo(
+                clean_location, norm_loc, ttl_seconds, stale_max_age_seconds
+            )
+        if payload.get("available") and store_keys:
+            _store_cached_weather(store_keys, payload)
+        return payload
+    except RateLimitExceededError as exc:
+        return _stale_fallback_or_error(
+            candidate_keys,
+            ttl_seconds,
+            stale_max_age_seconds,
+            provider_label,
+            clean_location,
+            str(exc),
+        )
+    except httpx.TimeoutException:
+        logger.warning(
+            "Weather provider request timed out: provider=%s location=%r",
+            provider_label,
+            clean_location,
+        )
+        return _stale_fallback_or_error(
+            candidate_keys,
+            ttl_seconds,
+            stale_max_age_seconds,
+            provider_label,
+            clean_location,
+            f"{provider_label} timed out. Please try again in a moment.",
+        )
+    except httpx.HTTPStatusError as exc:
+        reason = _format_http_status_error(provider_label, clean_location, exc)
+        return _stale_fallback_or_error(
+            candidate_keys,
+            ttl_seconds,
+            stale_max_age_seconds,
+            provider_label,
+            clean_location,
+            reason,
+        )
+    except httpx.HTTPError as exc:
+        logger.warning(
+            "Weather provider transport error: provider=%s location=%r error=%s",
+            provider_label,
+            clean_location,
+            _redact_secrets(str(exc)),
+        )
+        return _stale_fallback_or_error(
+            candidate_keys,
+            ttl_seconds,
+            stale_max_age_seconds,
+            provider_label,
+            clean_location,
+            f"Unable to reach {provider_label} ({exc.__class__.__name__}). No fabricated data is shown.",
+        )
+
+
 async def get_weather_for_location(location: str) -> dict:
-    """Fetch live weather from configured provider; never fabricate unavailable weather."""
+    """Fetch live weather using server-side TTL cache, request deduplication, and 429 backoff."""
     settings = get_settings()
     clean_location = (location or "").strip()
-    provider_key = settings.WEATHER_PROVIDER.strip().lower().replace("-", "_")
+    raw_provider = settings.WEATHER_PROVIDER.strip().lower().replace("-", "_")
 
     if not clean_location:
         return {
             "available": False,
-            "provider": provider_key or "none",
+            "provider": raw_provider or "none",
             "location": "",
             "error_message": "Please enter a city, town, or district name.",
         }
 
-    is_openweather = provider_key in ("openweather", "openweathermap")
-    is_open_meteo = provider_key in ("open_meteo", "openmeteo", "")
-    provider_label = "OpenWeatherMap" if is_openweather else "Open-Meteo" if is_open_meteo else provider_key
+    is_openweather = raw_provider in ("openweather", "openweathermap")
+    is_open_meteo = raw_provider in ("open_meteo", "openmeteo", "")
+    provider_key = "openweather" if is_openweather else "open_meteo" if is_open_meteo else raw_provider
+    provider_label = "OpenWeatherMap" if is_openweather else "Open-Meteo" if is_open_meteo else raw_provider
 
     if not is_openweather and not is_open_meteo:
         logger.error("Unsupported WEATHER_PROVIDER=%r configured.", settings.WEATHER_PROVIDER)
@@ -417,42 +848,56 @@ async def get_weather_for_location(location: str) -> dict:
             ),
         }
 
+    ttl_seconds = max(60, settings.WEATHER_CACHE_TTL_SECONDS)
+    stale_max_age_seconds = max(ttl_seconds, settings.WEATHER_STALE_MAX_AGE_SECONDS)
+    norm_loc = _normalize_location_key(clean_location)
+
+    candidate_keys = [f"{provider_key}:{norm_loc}"]
+    cached_place = _get_cached_geocode(norm_loc) if is_open_meteo else None
+    if cached_place and "latitude" in cached_place and "longitude" in cached_place:
+        candidate_keys.append(
+            f"{provider_key}:{_coord_cache_key(float(cached_place['latitude']), float(cached_place['longitude']))}"
+        )
+
+    # 1. Fast path: return fresh cached weather without hitting external API
+    cached_hit = _get_cached_weather(candidate_keys, ttl_seconds, stale_max_age_seconds)
+    if cached_hit is not None and not cached_hit[1]:
+        payload, _, age = cached_hit
+        payload["cached"] = True
+        payload["is_stale"] = False
+        payload["cache_age_seconds"] = age
+        payload["notice"] = f"Cached weather data ({_format_age(age)} old)."
+        logger.debug("Weather cache hit for location=%r age=%ss", clean_location, age)
+        return payload
+
+    # 2. Request deduplication: coalesce concurrent fetches for the same normalized location
+    loop_id = id(asyncio.get_running_loop())
+    flight_key = (loop_id, f"{provider_key}:{norm_loc}")
+    is_owner = False
+
+    with _state_lock:
+        task = _in_flight_requests.get(flight_key)
+        if task is None or task.done():
+            task = asyncio.create_task(
+                _execute_weather_fetch(
+                    clean_location=clean_location,
+                    norm_loc=norm_loc,
+                    provider_key=provider_key,
+                    provider_label=provider_label,
+                    is_openweather=is_openweather,
+                    ttl_seconds=ttl_seconds,
+                    stale_max_age_seconds=stale_max_age_seconds,
+                    openweather_api_key=settings.OPENWEATHER_API_KEY,
+                )
+            )
+            _in_flight_requests[flight_key] = task
+            is_owner = True
+
     try:
-        if is_openweather:
-            return await _fetch_openweather(clean_location, settings.OPENWEATHER_API_KEY)
-        return await _fetch_open_meteo(clean_location)
-    except httpx.TimeoutException:
-        logger.warning(
-            "Weather provider request timed out: provider=%s location=%r",
-            provider_label,
-            clean_location,
-        )
-        return {
-            "available": False,
-            "provider": provider_label,
-            "location": clean_location,
-            "error_message": f"{provider_label} timed out. Please try again in a moment.",
-        }
-    except httpx.HTTPStatusError as exc:
-        return {
-            "available": False,
-            "provider": provider_label,
-            "location": clean_location,
-            "error_message": _format_http_status_error(provider_label, clean_location, exc),
-        }
-    except httpx.HTTPError as exc:
-        logger.warning(
-            "Weather provider transport error: provider=%s location=%r error=%s",
-            provider_label,
-            clean_location,
-            _redact_secrets(str(exc)),
-        )
-        return {
-            "available": False,
-            "provider": provider_label,
-            "location": clean_location,
-            "error_message": (
-                f"Unable to reach {provider_label} ({exc.__class__.__name__}). "
-                "No fabricated data is shown."
-            ),
-        }
+        result = await asyncio.shield(task)
+        return deepcopy(result)
+    finally:
+        if is_owner:
+            with _state_lock:
+                if _in_flight_requests.get(flight_key) is task:
+                    _in_flight_requests.pop(flight_key, None)

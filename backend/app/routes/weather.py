@@ -33,19 +33,31 @@ async def fetch_weather(
     result = await get_weather_for_location(target_location)
 
     if result.get("available"):
-        report = WeatherReport(
-            user_id=current_user.id,
-            location=result["location"],
-            latitude=result.get("latitude"),
-            longitude=result.get("longitude"),
-            temperature_c=result["temperature_c"],
-            humidity=result["humidity"],
-            rainfall_mm=result["rainfall_mm"],
-            condition_text=result["condition_text"],
-            advisory=" | ".join(result.get("advisories", [])),
-            provider=result["provider"],
-        )
-        db.add(report)
-        db.commit()
+        should_persist = not result.get("cached")
+        if not should_persist:
+            latest_user_report = (
+                db.query(WeatherReport)
+                .filter(WeatherReport.user_id == current_user.id)
+                .order_by(WeatherReport.fetched_at.desc())
+                .first()
+            )
+            if latest_user_report is None or latest_user_report.location != result["location"]:
+                should_persist = True
+
+        if should_persist:
+            report = WeatherReport(
+                user_id=current_user.id,
+                location=result["location"],
+                latitude=result.get("latitude"),
+                longitude=result.get("longitude"),
+                temperature_c=result["temperature_c"],
+                humidity=result["humidity"],
+                rainfall_mm=result["rainfall_mm"],
+                condition_text=result["condition_text"],
+                advisory=" | ".join(result.get("advisories", [])),
+                provider=result["provider"],
+            )
+            db.add(report)
+            db.commit()
 
     return WeatherResponse(**result)

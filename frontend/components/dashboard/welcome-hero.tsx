@@ -105,7 +105,18 @@ export function WelcomeHero({ user, weather, weatherLoading, weatherError }: Wel
             <>
               <div className="flex items-start justify-between gap-4">
                 <div className="flex flex-col gap-1">
-                  <p className="text-xs font-medium text-muted-foreground">{weather.location}</p>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <p className="text-xs font-medium text-muted-foreground">{weather.location}</p>
+                    {weather.is_stale ? (
+                      <span className="rounded-full bg-warning/25 px-2 py-0.5 text-[10px] font-semibold text-warning-foreground">
+                        Cached (stale)
+                      </span>
+                    ) : weather.cached ? (
+                      <span className="rounded-full bg-secondary px-2 py-0.5 text-[10px] font-semibold text-secondary-foreground">
+                        Cached
+                      </span>
+                    ) : null}
+                  </div>
                   <p className="font-mono text-4xl font-semibold tracking-tight">
                     {weather.temperature_c !== null ? `${Math.round(weather.temperature_c)}°C` : '—'}
                   </p>
@@ -117,6 +128,12 @@ export function WelcomeHero({ user, weather, weatherLoading, weatherError }: Wel
                   strokeWidth={1.5}
                 />
               </div>
+
+              {weather.is_stale && weather.notice ? (
+                <p className="rounded-lg border border-warning/40 bg-warning/15 px-2.5 py-1.5 text-[11px] leading-snug text-warning-foreground">
+                  {weather.notice}
+                </p>
+              ) : null}
 
               <div className="flex flex-wrap gap-4 text-sm">
                 {weather.humidity !== null ? (

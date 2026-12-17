@@ -59,6 +59,12 @@ class Settings:
             os.getenv("WEATHER_PROVIDER", "open_meteo").strip().lower().replace("-", "_")
         )
         self.OPENWEATHER_API_KEY: str = os.getenv("OPENWEATHER_API_KEY", "").strip()
+        self.WEATHER_CACHE_TTL_SECONDS: int = int(
+            os.getenv("WEATHER_CACHE_TTL_SECONDS", "1200")
+        )
+        self.WEATHER_STALE_MAX_AGE_SECONDS: int = int(
+            os.getenv("WEATHER_STALE_MAX_AGE_SECONDS", "7200")
+        )
 
         # LLM Chatbot
         self.LLM_PROVIDER: str = os.getenv("LLM_PROVIDER", "gemini").lower()

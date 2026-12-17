@@ -55,12 +55,19 @@ function WeatherContent() {
   const [activeLocation, setActiveLocation] = useState<string | undefined>(undefined)
   const [chart, setChart] = useState<'temperature' | 'rain'>('temperature')
 
-  const { data, error, isLoading, mutate } = useWeather(activeLocation)
+  const { data, error, isLoading, isValidating, mutate } = useWeather(activeLocation)
 
   function handleSearch(e: React.FormEvent) {
     e.preventDefault()
-    const trimmed = searchInput.trim()
-    setActiveLocation(trimmed || undefined)
+    const trimmed = searchInput.trim().replace(/\s+/g, ' ')
+    if (!trimmed) {
+      setActiveLocation(undefined)
+      return
+    }
+    if (trimmed.toLowerCase() === (activeLocation ?? '').toLowerCase()) {
+      return
+    }
+    setActiveLocation(trimmed)
   }
 
   return (
@@ -173,11 +180,12 @@ function WeatherContent() {
               ) : null}
               <button
                 type="button"
+                disabled={isValidating}
                 onClick={() => mutate()}
-                className="inline-flex h-10 items-center gap-2 rounded-xl border border-border bg-card px-4 text-sm font-semibold transition-colors hover:bg-muted"
+                className="inline-flex h-10 items-center gap-2 rounded-xl border border-border bg-card px-4 text-sm font-semibold transition-colors hover:bg-muted disabled:opacity-60"
               >
-                <RefreshCw className="size-4" aria-hidden="true" />
-                Retry
+                <RefreshCw className={cn('size-4', isValidating && 'animate-spin')} aria-hidden="true" />
+                {isValidating ? 'Refreshing…' : 'Retry'}
               </button>
             </div>
           </CardBody>
@@ -223,6 +231,19 @@ function LiveWeatherPanels({
 
   return (
     <>
+      {data.is_stale && data.notice ? (
+        <div
+          role="status"
+          className="flex items-start gap-2.5 rounded-2xl border border-warning/40 bg-warning/15 p-4 text-sm text-warning-foreground"
+        >
+          <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+          <div className="flex flex-col gap-0.5">
+            <span className="font-semibold">Showing cached weather data (possibly stale)</span>
+            <span className="text-xs opacity-90">{data.notice}</span>
+          </div>
+        </div>
+      ) : null}
+
       <div className="grid gap-6 lg:grid-cols-3">
         <Card className="overflow-hidden lg:col-span-2">
           <div className="flex flex-col gap-6 bg-secondary p-6 md:flex-row md:items-center md:justify-between">
@@ -232,6 +253,11 @@ function LiveWeatherPanels({
                 <div className="flex flex-wrap items-center gap-2">
                   <p className="text-sm font-medium text-secondary-foreground/85">{data.location}</p>
                   <Badge tone="neutral">{data.provider}</Badge>
+                  {data.is_stale ? (
+                    <Badge tone="amber">Cached (Stale)</Badge>
+                  ) : data.cached ? (
+                    <Badge tone="green">Cached</Badge>
+                  ) : null}
                 </div>
                 <p className="font-mono text-6xl font-semibold tracking-tighter text-secondary-foreground">
                   {Math.round(temp)}°C

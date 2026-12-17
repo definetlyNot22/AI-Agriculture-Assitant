@@ -89,6 +89,10 @@ export interface WeatherResponse {
   advisories: string[]
   error_message: string | null
   fetched_at: string | null
+  cached?: boolean
+  is_stale?: boolean
+  cache_age_seconds?: number | null
+  notice?: string | null
 }
 
 // ============================================================================

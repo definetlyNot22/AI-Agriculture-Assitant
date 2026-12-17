@@ -199,3 +199,132 @@ def test_weather_http_status_error_messages_and_secret_redaction(caplog):
     err_429 = httpx.HTTPStatusError("429", request=req_om, response=resp_429)
     msg_429 = _format_http_status_error("Open-Meteo", "Pune", err_429)
     assert "HTTP 429" in msg_429
+
+
+def test_weather_cache_dedup_and_429_stale_fallback(monkeypatch):
+    import asyncio
+    import time
+    import httpx
+    from app.services import weather_service
+
+    weather_service.clear_weather_cache()
+    calls = {"geo": 0, "forecast": 0}
+    mode = {"rate_limit": False}
+
+    class FakeAsyncClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def get(self, url, params=None):
+            req = httpx.Request("GET", url, params=params)
+            if "geocoding-api.open-meteo.com" in url:
+                calls["geo"] += 1
+                return httpx.Response(
+                    200,
+                    json={
+                        "results": [
+                            {
+                                "name": "Agra",
+                                "admin1": "Uttar Pradesh",
+                                "country": "India",
+                                "latitude": 27.18,
+                                "longitude": 78.02,
+                            }
+                        ]
+                    },
+                    request=req,
+                )
+
+            calls["forecast"] += 1
+            if mode["rate_limit"]:
+                return httpx.Response(
+                    429,
+                    headers={"Retry-After": "30"},
+                    json={"reason": "Too many requests"},
+                    request=req,
+                )
+
+            await asyncio.sleep(0.05)
+            return httpx.Response(
+                200,
+                json={
+                    "current": {
+                        "temperature_2m": 24.5,
+                        "relative_humidity_2m": 58,
+                        "rain": 0.0,
+                        "weather_code": 1,
+                        "wind_speed_10m": 8.4,
+                    },
+                    "daily": {
+                        "time": ["2026-12-17", "2026-12-18"],
+                        "weather_code": [1, 2],
+                        "temperature_2m_max": [26.0, 25.5],
+                        "temperature_2m_min": [12.0, 11.5],
+                        "precipitation_sum": [0.0, 0.0],
+                        "relative_humidity_2m_mean": [55, 60],
+                    },
+                },
+                request=req,
+            )
+
+    monkeypatch.setattr(weather_service.httpx, "AsyncClient", FakeAsyncClient)
+
+    async def run_checks():
+        # 1. Concurrent deduplication: 8 simultaneous requests for Agra variants -> 1 upstream call
+        results = await asyncio.gather(
+            weather_service.get_weather_for_location("Agra"),
+            weather_service.get_weather_for_location("  agra  "),
+            weather_service.get_weather_for_location("AGRA"),
+            weather_service.get_weather_for_location("Agra"),
+            weather_service.get_weather_for_location("agra "),
+            weather_service.get_weather_for_location("Agra"),
+            weather_service.get_weather_for_location("Agra"),
+            weather_service.get_weather_for_location("agra"),
+        )
+        assert all(r["available"] is True for r in results)
+        assert all(r["temperature_c"] == 24.5 for r in results)
+        assert calls["geo"] == 1
+        assert calls["forecast"] == 1
+
+        # 2. Subsequent visit reuses fresh cache (0 additional upstream calls)
+        cached_res = await weather_service.get_weather_for_location("Agra, Uttar Pradesh, India")
+        assert cached_res["available"] is True
+        assert cached_res["cached"] is True
+        assert cached_res["is_stale"] is False
+        assert calls["forecast"] == 1
+
+        # 3. Expire fresh TTL to simulate stale cache + HTTP 429 rate limit
+        with weather_service._state_lock:
+            past = time.monotonic() - 1500
+            for k, (_, payload) in list(weather_service._weather_cache.items()):
+                weather_service._weather_cache[k] = (past, payload)
+        mode["rate_limit"] = True
+
+        stale_res = await weather_service.get_weather_for_location("Agra")
+        assert stale_res["available"] is True
+        assert stale_res["cached"] is True
+        assert stale_res["is_stale"] is True
+        assert "cached" in (stale_res.get("notice") or "").lower()
+        assert calls["forecast"] == 2  # Retry-After=30 entered cooldown immediately without retrying
+
+        # 4. Subsequent call during cooldown does NOT touch Open-Meteo at all
+        cooldown_res = await weather_service.get_weather_for_location("Agra")
+        assert cooldown_res["available"] is True
+        assert cooldown_res["is_stale"] is True
+        assert calls["forecast"] == 2
+
+        # 5. Uncached city during cooldown returns honest error (never fabricated data)
+        uncached_res = await weather_service.get_weather_for_location("Jaipur")
+        assert uncached_res["available"] is False
+        assert uncached_res.get("temperature_c") is None
+        assert "rate limit" in (uncached_res.get("error_message") or "").lower()
+        assert calls["forecast"] == 2
+
+    asyncio.run(run_checks())
+    weather_service.clear_weather_cache()
