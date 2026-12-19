@@ -29,7 +29,11 @@ class WeatherResponse(BaseModel):
     advisories: List[str] = []
     error_message: Optional[str] = None
     fetched_at: Optional[datetime] = None
+    last_successful_at: Optional[datetime] = None
     cached: bool = False
     is_stale: bool = False
     cache_age_seconds: Optional[int] = None
+    cooldown_active: bool = False
+    retry_after_seconds: Optional[int] = None
+    cooldown_until: Optional[datetime] = None
     notice: Optional[str] = None

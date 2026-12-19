@@ -310,6 +310,10 @@ def test_weather_cache_dedup_and_429_stale_fallback(monkeypatch):
         assert stale_res["available"] is True
         assert stale_res["cached"] is True
         assert stale_res["is_stale"] is True
+        assert stale_res["cooldown_active"] is True
+        assert stale_res["retry_after_seconds"] == 30
+        assert stale_res["cooldown_until"] is not None
+        assert stale_res["last_successful_at"] is not None
         assert "cached" in (stale_res.get("notice") or "").lower()
         assert calls["forecast"] == 2  # Retry-After=30 entered cooldown immediately without retrying
 
@@ -317,14 +321,48 @@ def test_weather_cache_dedup_and_429_stale_fallback(monkeypatch):
         cooldown_res = await weather_service.get_weather_for_location("Agra")
         assert cooldown_res["available"] is True
         assert cooldown_res["is_stale"] is True
+        assert cooldown_res["cooldown_active"] is True
         assert calls["forecast"] == 2
 
-        # 5. Uncached city during cooldown returns honest error (never fabricated data)
+        # 5. Uncached city during cooldown returns honest error + cooldown metadata (never fabricated data)
         uncached_res = await weather_service.get_weather_for_location("Jaipur")
         assert uncached_res["available"] is False
         assert uncached_res.get("temperature_c") is None
-        assert "rate limit" in (uncached_res.get("error_message") or "").lower()
+        assert uncached_res["cooldown_active"] is True
+        assert uncached_res["retry_after_seconds"] >= 1
+        assert "cooldown active" in (uncached_res.get("error_message") or "").lower()
         assert calls["forecast"] == 2
+
+        # 6. Simulate cooldown expiry + concurrent calls across multiple cities when 429 STILL persists:
+        #    Half-open probe gate must allow only ONE controlled probe request, and on 429 re-arm cooldown.
+        with weather_service._state_lock:
+            weather_service._rate_limit_until["open_meteo"] = time.monotonic() - 1.0
+
+        probe_results = await asyncio.gather(
+            weather_service.get_weather_for_location("Agra"),
+            weather_service.get_weather_for_location("Mathura"),
+            weather_service.get_weather_for_location("Agra"),
+        )
+        # Only 1 extra forecast call (for Agra probe); Mathura waited and saw re-armed cooldown!
+        assert calls["forecast"] == 3
+        assert probe_results[0]["available"] is True
+        assert probe_results[0]["is_stale"] is True
+        assert probe_results[0]["cooldown_active"] is True
+        assert probe_results[1]["available"] is False
+        assert probe_results[1]["cooldown_active"] is True
+
+        # 7. Simulate second cooldown expiry where Open-Meteo recovers (200 OK)
+        with weather_service._state_lock:
+            weather_service._rate_limit_until["open_meteo"] = time.monotonic() - 1.0
+        mode["rate_limit"] = False
+
+        recovered = await weather_service.get_weather_for_location("Agra")
+        assert recovered["available"] is True
+        assert recovered["cached"] is False
+        assert recovered["is_stale"] is False
+        assert recovered["cooldown_active"] is False
+        assert recovered["last_successful_at"] is not None
+        assert weather_service.get_cooldown_status("open_meteo")["consecutive_rate_limits"] == 0
 
     asyncio.run(run_checks())
     weather_service.clear_weather_cache()

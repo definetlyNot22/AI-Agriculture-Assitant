@@ -1,6 +1,6 @@
 'use client'
 
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import Link from 'next/link'
 import {
   Area,
@@ -15,6 +15,7 @@ import {
 } from 'recharts'
 import {
   AlertCircle,
+  Clock,
   CloudOff,
   CloudRain,
   Droplets,
@@ -27,6 +28,10 @@ import {
 import { useAuth } from '@/components/auth/auth-context'
 import { AuthGate } from '@/components/auth/auth-gate'
 import { useWeather } from '@/hooks/use-farm-data'
+import {
+  formatWeatherTimestamp,
+  useCooldownCountdown,
+} from '@/hooks/use-cooldown-countdown'
 import { Card, CardBody, CardHeader } from '@/components/agri/card'
 import { Badge } from '@/components/agri/badge'
 import { Skeleton, WeatherIcon, mapConditionText } from '@/components/agri/misc'
@@ -54,8 +59,16 @@ function WeatherContent() {
   const [searchInput, setSearchInput] = useState('')
   const [activeLocation, setActiveLocation] = useState<string | undefined>(undefined)
   const [chart, setChart] = useState<'temperature' | 'rain'>('temperature')
+  const refreshInFlightRef = useRef(false)
 
   const { data, error, isLoading, isValidating, mutate } = useWeather(activeLocation)
+  const { isCoolingDown, cooldownExpired, formattedCountdown } = useCooldownCountdown(
+    data?.cooldown_active,
+    data?.cooldown_until,
+    data?.retry_after_seconds,
+  )
+
+  const lastUpdatedLabel = formatWeatherTimestamp(data?.last_successful_at || data?.fetched_at)
 
   function handleSearch(e: React.FormEvent) {
     e.preventDefault()
@@ -70,18 +83,36 @@ function WeatherContent() {
     setActiveLocation(trimmed)
   }
 
+  async function handleControlledRefresh() {
+    if (isCoolingDown || isValidating || refreshInFlightRef.current) return
+    refreshInFlightRef.current = true
+    try {
+      await mutate()
+    } finally {
+      refreshInFlightRef.current = false
+    }
+  }
+
   return (
     <div className="flex flex-col gap-6">
       <Card>
         <CardBody className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="flex items-center gap-2 text-sm text-muted-foreground">
-            <MapPin className="size-4 shrink-0 text-primary" aria-hidden="true" />
-            <span>
-              Showing forecast for{' '}
-              <strong className="text-foreground">
-                {activeLocation || user?.location || 'No default location set'}
-              </strong>
-            </span>
+          <div className="flex flex-col gap-1">
+            <div className="flex items-center gap-2 text-sm text-muted-foreground">
+              <MapPin className="size-4 shrink-0 text-primary" aria-hidden="true" />
+              <span>
+                Showing forecast for{' '}
+                <strong className="text-foreground">
+                  {activeLocation || user?.location || 'No default location set'}
+                </strong>
+              </span>
+            </div>
+            {lastUpdatedLabel ? (
+              <p className="flex items-center gap-1.5 text-xs text-muted-foreground">
+                <Clock className="size-3.5 text-primary" aria-hidden="true" />
+                <span>Last successful update: {lastUpdatedLabel}</span>
+              </p>
+            ) : null}
           </div>
 
           <form onSubmit={handleSearch} className="flex flex-1 gap-2 sm:max-w-md">
@@ -140,11 +171,12 @@ function WeatherContent() {
             </p>
             <button
               type="button"
-              onClick={() => mutate()}
-              className="inline-flex h-10 items-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90"
+              disabled={isValidating}
+              onClick={handleControlledRefresh}
+              className="inline-flex h-10 items-center gap-2 rounded-xl bg-primary px-4 text-sm font-semibold text-primary-foreground transition-colors hover:bg-primary/90 disabled:opacity-60"
             >
-              <RefreshCw className="size-4" aria-hidden="true" />
-              Retry
+              <RefreshCw className={cn('size-4', isValidating && 'animate-spin')} aria-hidden="true" />
+              {isValidating ? 'Refreshing…' : 'Retry'}
             </button>
           </CardBody>
         </Card>
@@ -154,11 +186,14 @@ function WeatherContent() {
             <span className="flex size-14 items-center justify-center rounded-2xl bg-muted text-muted-foreground">
               <CloudOff className="size-7" aria-hidden="true" />
             </span>
-            <div className="flex flex-col gap-1">
+            <div className="flex flex-col gap-1.5">
               <div className="flex flex-wrap items-center justify-center gap-2">
                 <h2 className="text-lg font-bold">Live weather unavailable</h2>
                 {data?.provider && data.provider !== 'none' ? (
                   <Badge tone="neutral">{data.provider}</Badge>
+                ) : null}
+                {isCoolingDown ? (
+                  <Badge tone="amber">Cooldown · {formattedCountdown}</Badge>
                 ) : null}
               </div>
               {data?.location ? (
@@ -168,6 +203,22 @@ function WeatherContent() {
                 {data?.error_message ||
                   'Please enter a location above or set your farm location in Profile to retrieve live weather.'}
               </p>
+              {lastUpdatedLabel ? (
+                <p className="text-xs text-muted-foreground">
+                  Last successful update: <span className="font-medium text-foreground">{lastUpdatedLabel}</span>
+                </p>
+              ) : null}
+              {isCoolingDown ? (
+                <p className="text-xs font-medium text-warning-foreground">
+                  Upstream rate limit cooldown active. Next fresh check allowed in{' '}
+                  <span className="font-mono font-semibold">{formattedCountdown}</span> (no automatic
+                  requests are being sent).
+                </p>
+              ) : cooldownExpired ? (
+                <p className="text-xs font-medium text-primary">
+                  Cooldown finished. Click below to run a single controlled weather check.
+                </p>
+              ) : null}
             </div>
             <div className="flex flex-wrap justify-center gap-2">
               {!user?.location ? (
@@ -180,18 +231,32 @@ function WeatherContent() {
               ) : null}
               <button
                 type="button"
-                disabled={isValidating}
-                onClick={() => mutate()}
-                className="inline-flex h-10 items-center gap-2 rounded-xl border border-border bg-card px-4 text-sm font-semibold transition-colors hover:bg-muted disabled:opacity-60"
+                disabled={isCoolingDown || isValidating}
+                onClick={handleControlledRefresh}
+                className="inline-flex h-10 items-center gap-2 rounded-xl border border-border bg-card px-4 text-sm font-semibold transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
               >
                 <RefreshCw className={cn('size-4', isValidating && 'animate-spin')} aria-hidden="true" />
-                {isValidating ? 'Refreshing…' : 'Retry'}
+                {isCoolingDown
+                  ? `Wait ${formattedCountdown}`
+                  : isValidating
+                    ? 'Checking…'
+                    : 'Check fresh weather'}
               </button>
             </div>
           </CardBody>
         </Card>
       ) : (
-        <LiveWeatherPanels data={data} chart={chart} setChart={setChart} />
+        <LiveWeatherPanels
+          data={data}
+          chart={chart}
+          setChart={setChart}
+          isCoolingDown={isCoolingDown}
+          cooldownExpired={cooldownExpired}
+          formattedCountdown={formattedCountdown}
+          lastUpdatedLabel={lastUpdatedLabel}
+          isValidating={isValidating}
+          onRefresh={handleControlledRefresh}
+        />
       )}
     </div>
   )
@@ -201,10 +266,22 @@ function LiveWeatherPanels({
   data,
   chart,
   setChart,
+  isCoolingDown,
+  cooldownExpired,
+  formattedCountdown,
+  lastUpdatedLabel,
+  isValidating,
+  onRefresh,
 }: {
   data: NonNullable<ReturnType<typeof useWeather>['data']>
   chart: 'temperature' | 'rain'
   setChart: (v: 'temperature' | 'rain') => void
+  isCoolingDown: boolean
+  cooldownExpired: boolean
+  formattedCountdown: string
+  lastUpdatedLabel: string | null
+  isValidating: boolean
+  onRefresh: () => void
 }) {
   const temp = data.temperature_c ?? 0
   const humidity = data.humidity ?? 0
@@ -231,16 +308,45 @@ function LiveWeatherPanels({
 
   return (
     <>
-      {data.is_stale && data.notice ? (
+      {data.is_stale || data.cooldown_active ? (
         <div
           role="status"
-          className="flex items-start gap-2.5 rounded-2xl border border-warning/40 bg-warning/15 p-4 text-sm text-warning-foreground"
+          className="flex flex-col gap-3 rounded-2xl border border-warning/40 bg-warning/15 p-4 text-sm text-warning-foreground sm:flex-row sm:items-center sm:justify-between"
         >
-          <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
-          <div className="flex flex-col gap-0.5">
-            <span className="font-semibold">Showing cached weather data (possibly stale)</span>
-            <span className="text-xs opacity-90">{data.notice}</span>
+          <div className="flex items-start gap-2.5">
+            <AlertCircle className="mt-0.5 size-4 shrink-0" aria-hidden="true" />
+            <div className="flex flex-col gap-1">
+              <span className="font-semibold">
+                Showing cached weather data{data.is_stale ? ' (potentially stale)' : ''}
+              </span>
+              {data.notice ? <span className="text-xs opacity-90">{data.notice}</span> : null}
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                {lastUpdatedLabel ? <span>Last successful update: {lastUpdatedLabel}</span> : null}
+                {isCoolingDown ? (
+                  <span>
+                    Fresh check available in{' '}
+                    <strong className="font-mono">{formattedCountdown}</strong>
+                  </span>
+                ) : cooldownExpired ? (
+                  <span>Cooldown ended — ready for one controlled fresh check.</span>
+                ) : null}
+              </div>
+            </div>
           </div>
+
+          <button
+            type="button"
+            disabled={isCoolingDown || isValidating}
+            onClick={onRefresh}
+            className="inline-flex h-9 shrink-0 items-center gap-2 rounded-xl border border-warning/40 bg-card px-3.5 text-xs font-semibold text-foreground transition-colors hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <RefreshCw className={cn('size-3.5', isValidating && 'animate-spin')} aria-hidden="true" />
+            {isCoolingDown
+              ? `Wait ${formattedCountdown}`
+              : isValidating
+                ? 'Refreshing…'
+                : 'Try fresh update'}
+          </button>
         </div>
       ) : null}
 
@@ -265,16 +371,14 @@ function LiveWeatherPanels({
                 <p className="font-medium text-secondary-foreground">{data.condition_text || 'Current weather'}</p>
               </div>
             </div>
-            {data.latitude !== null && data.longitude !== null ? (
-              <div className="flex flex-col gap-1 text-xs text-secondary-foreground/80 md:text-right">
+            <div className="flex flex-col gap-1 text-xs text-secondary-foreground/80 md:text-right">
+              {data.latitude !== null && data.longitude !== null ? (
                 <span className="font-mono">
                   Lat {data.latitude.toFixed(2)} · Lon {data.longitude.toFixed(2)}
                 </span>
-                {data.fetched_at ? (
-                  <span>Updated {new Date(data.fetched_at).toLocaleTimeString()}</span>
-                ) : null}
-              </div>
-            ) : null}
+              ) : null}
+              {lastUpdatedLabel ? <span>Updated {lastUpdatedLabel}</span> : null}
+            </div>
           </div>
 
           <CardBody className="grid grid-cols-1 gap-3 sm:grid-cols-3">
@@ -293,9 +397,7 @@ function LiveWeatherPanels({
         <Card className="flex flex-col">
           <CardHeader
             title="Farming advisories"
-            description={
-              data.fetched_at ? `Updated ${new Date(data.fetched_at).toLocaleTimeString()}` : 'Live agronomic rules'
-            }
+            description={lastUpdatedLabel ? `Last updated ${lastUpdatedLabel}` : 'Live agronomic rules'}
             icon={<Sprout className="size-5" aria-hidden="true" />}
           />
           <CardBody className="flex flex-1 flex-col justify-between gap-4">

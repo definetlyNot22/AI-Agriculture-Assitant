@@ -59,5 +59,14 @@ async def fetch_weather(
             )
             db.add(report)
             db.commit()
+    elif not result.get("last_successful_at"):
+        latest_user_report = (
+            db.query(WeatherReport)
+            .filter(WeatherReport.user_id == current_user.id)
+            .order_by(WeatherReport.fetched_at.desc())
+            .first()
+        )
+        if latest_user_report is not None:
+            result["last_successful_at"] = latest_user_report.fetched_at
 
     return WeatherResponse(**result)

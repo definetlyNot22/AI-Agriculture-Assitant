@@ -1,12 +1,12 @@
 """Weather intelligence service integrating legitimate live weather APIs with caching,
-request deduplication, and bounded HTTP 429 backoff."""
+request deduplication, centralized HTTP 429 cooldown, and controlled post-cooldown probing."""
 
 import asyncio
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import logging
-import random
+import math
 import re
 import threading
 import time
@@ -22,15 +22,20 @@ HTTP_HEADERS = {"User-Agent": "SmartAgricultureAssistant/1.0"}
 
 GEOCODE_CACHE_TTL_SECONDS = 86400  # 24 hours
 DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS = 60.0
-MAX_RATE_LIMIT_COOLDOWN_SECONDS = 300.0
-MAX_INLINE_BACKOFF_WAIT_SECONDS = 5.0
+MAX_RATE_LIMIT_COOLDOWN_SECONDS = 3600.0
+MAX_SHORT_RETRY_AFTER_SECONDS = 2.0
 
-# Thread-safe in-memory caches and cooldown tracking
+# Thread-safe in-memory caches, centralized cooldown state, and request deduplication
 _state_lock = threading.Lock()
 _weather_cache: Dict[str, Tuple[float, dict]] = {}  # cache_key -> (stored_monotonic_ts, payload)
 _geocode_cache: Dict[str, Tuple[float, dict]] = {}  # norm_location -> (stored_monotonic_ts, place)
 _rate_limit_until: Dict[str, float] = {}  # provider_key -> monotonic deadline
+_rate_limit_until_utc: Dict[str, datetime] = {}  # provider_key -> UTC wall-clock deadline
+_consecutive_rate_limits: Dict[str, int] = {}  # provider_key -> consecutive 429 count
+_needs_cooldown_probe: Dict[str, bool] = {}  # provider_key -> True after a 429 until a 200 succeeds
+_last_success_by_key: Dict[str, datetime] = {}  # cache_key -> last successful UTC timestamp
 _in_flight_requests: Dict[Tuple[int, str], asyncio.Task] = {}
+_probe_in_flight: Dict[str, Tuple[int, asyncio.Event]] = {}
 
 # WMO Weather interpretation codes for Open-Meteo
 WMO_CODES = {
@@ -61,19 +66,57 @@ WMO_CODES = {
 class RateLimitExceededError(Exception):
     """Raised internally when a weather provider returns HTTP 429 or is in cooldown."""
 
-    def __init__(self, provider_label: str, retry_after_seconds: float, message: str) -> None:
+    def __init__(
+        self,
+        provider_label: str,
+        retry_after_seconds: float,
+        cooldown_until: datetime,
+        message: str,
+    ) -> None:
         super().__init__(message)
         self.provider_label = provider_label
         self.retry_after_seconds = retry_after_seconds
+        self.cooldown_until = cooldown_until
 
 
 def clear_weather_cache() -> None:
-    """Clear all weather, geocode, and cooldown state (primarily for tests)."""
+    """Clear all weather, geocode, cooldown, and in-flight state (primarily for tests)."""
     with _state_lock:
         _weather_cache.clear()
         _geocode_cache.clear()
         _rate_limit_until.clear()
+        _rate_limit_until_utc.clear()
+        _consecutive_rate_limits.clear()
+        _needs_cooldown_probe.clear()
+        _last_success_by_key.clear()
         _in_flight_requests.clear()
+        _probe_in_flight.clear()
+
+
+def get_cooldown_status(provider_key: str = "open_meteo") -> dict:
+    """Return the centralized cooldown timer state for a weather provider."""
+    now = time.monotonic()
+    with _state_lock:
+        until = _rate_limit_until.get(provider_key, 0.0)
+        if until > now:
+            remaining = until - now
+            until_utc = _rate_limit_until_utc.get(provider_key) or (
+                datetime.now(timezone.utc) + timedelta(seconds=remaining)
+            )
+            return {
+                "cooldown_active": True,
+                "retry_after_seconds": max(1, int(math.ceil(remaining))),
+                "cooldown_until": until_utc,
+                "consecutive_rate_limits": _consecutive_rate_limits.get(provider_key, 1),
+            }
+        _rate_limit_until.pop(provider_key, None)
+        _rate_limit_until_utc.pop(provider_key, None)
+        return {
+            "cooldown_active": False,
+            "retry_after_seconds": None,
+            "cooldown_until": None,
+            "consecutive_rate_limits": _consecutive_rate_limits.get(provider_key, 0),
+        }
 
 
 def _parse_coordinates(location: str) -> Optional[Tuple[float, float]]:
@@ -137,13 +180,26 @@ def _get_cached_weather(
     return None
 
 
+def _get_last_success_ts(keys: list[str]) -> Optional[datetime]:
+    with _state_lock:
+        latest: Optional[datetime] = None
+        for key in keys:
+            ts = _last_success_by_key.get(key)
+            if ts and (latest is None or ts > latest):
+                latest = ts
+        return latest
+
+
 def _store_cached_weather(keys: list[str], payload: dict) -> None:
     now = time.monotonic()
     stored = deepcopy(payload)
+    fetched_at = stored.get("fetched_at") or datetime.now(timezone.utc)
+    stored["last_successful_at"] = fetched_at
     with _state_lock:
         for key in keys:
             if key:
                 _weather_cache[key] = (now, stored)
+                _last_success_by_key[key] = fetched_at
 
 
 def _get_cached_geocode(norm_loc: str) -> Optional[dict]:
@@ -165,24 +221,44 @@ def _store_cached_geocode(norm_loc: str, place: dict) -> None:
         _geocode_cache[norm_loc] = (now, deepcopy(place))
 
 
-def _get_rate_limit_remaining(provider_key: str) -> float:
-    now = time.monotonic()
+def _record_rate_limit_hit(provider_key: str, retry_after: Optional[float]) -> Tuple[float, datetime]:
+    """Activate or escalate centralized provider cooldown after an HTTP 429 response."""
     with _state_lock:
-        until = _rate_limit_until.get(provider_key, 0.0)
-        if until > now:
-            return until - now
+        streak = _consecutive_rate_limits.get(provider_key, 0) + 1
+        _consecutive_rate_limits[provider_key] = streak
+        _needs_cooldown_probe[provider_key] = True
+
+        if retry_after is not None and retry_after > 0:
+            cooldown_seconds = min(MAX_RATE_LIMIT_COOLDOWN_SECONDS, max(1.0, float(retry_after)))
+        else:
+            cooldown_seconds = min(
+                MAX_RATE_LIMIT_COOLDOWN_SECONDS,
+                DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS * (2 ** min(streak - 1, 4)),
+            )
+
+        now_mono = time.monotonic()
+        now_utc = datetime.now(timezone.utc)
+        deadline_mono = now_mono + cooldown_seconds
+        deadline_utc = now_utc + timedelta(seconds=cooldown_seconds)
+
+        existing_mono = _rate_limit_until.get(provider_key, 0.0)
+        if deadline_mono > existing_mono:
+            _rate_limit_until[provider_key] = deadline_mono
+            _rate_limit_until_utc[provider_key] = deadline_utc
+        else:
+            cooldown_seconds = max(1.0, existing_mono - now_mono)
+            deadline_utc = _rate_limit_until_utc.get(provider_key, deadline_utc)
+
+    return cooldown_seconds, deadline_utc
+
+
+def _record_provider_success(provider_key: str) -> None:
+    """Reset consecutive rate-limit streak and probe flag after a successful upstream call."""
+    with _state_lock:
+        _consecutive_rate_limits.pop(provider_key, None)
+        _needs_cooldown_probe.pop(provider_key, None)
         _rate_limit_until.pop(provider_key, None)
-    return 0.0
-
-
-def _set_rate_limit_cooldown(provider_key: str, seconds: float) -> float:
-    clamped = min(MAX_RATE_LIMIT_COOLDOWN_SECONDS, max(15.0, float(seconds)))
-    deadline = time.monotonic() + clamped
-    with _state_lock:
-        existing = _rate_limit_until.get(provider_key, 0.0)
-        if deadline > existing:
-            _rate_limit_until[provider_key] = deadline
-    return clamped
+        _rate_limit_until_utc.pop(provider_key, None)
 
 
 def _parse_retry_after(header_value: Optional[str]) -> Optional[float]:
@@ -263,7 +339,7 @@ def _format_http_status_error(
         return f"Location '{location}' was not found by {provider_label} (HTTP 404)."
 
     if status_code == 429:
-        return f"{provider_label} rate limit exceeded (HTTP 429). Please retry shortly."
+        return f"{provider_label} rate limit exceeded (HTTP 429). Please retry after cooldown."
 
     if status_code == 400:
         suffix = f": {detail}" if detail else ""
@@ -289,61 +365,50 @@ async def _get_with_rate_limit_backoff(
     provider_key: str,
     provider_label: str,
     location: str,
-    max_retries: int = 1,
 ) -> httpx.Response:
-    """Execute GET with bounded exponential backoff on HTTP 429 respecting Retry-After."""
-    for attempt in range(max_retries + 1):
-        resp = await client.get(url, params=params)
-        if resp.status_code != 429:
-            return resp
+    """Execute GET and activate centralized cooldown on HTTP 429 without retry storms."""
+    resp = await client.get(url, params=params)
+    if resp.status_code != 429:
+        return resp
 
-        retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
-        detail = _extract_provider_error_detail(resp)
-        safe_url = _redact_secrets(str(resp.request.url))
+    retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+    detail = _extract_provider_error_detail(resp)
+    safe_url = _redact_secrets(str(resp.request.url))
 
-        # Only do a short inline backoff if Retry-After is absent or very small;
-        # otherwise enter cooldown immediately instead of hammering the rate-limited provider.
-        if attempt < max_retries and (retry_after is None or retry_after <= MAX_INLINE_BACKOFF_WAIT_SECONDS):
-            backoff = (
-                retry_after
-                if retry_after is not None
-                else (1.5 * (2**attempt)) + random.uniform(0.1, 0.5)
-            )
-            if backoff <= MAX_INLINE_BACKOFF_WAIT_SECONDS:
-                logger.warning(
-                    "HTTP 429 from %s (%s) for location=%r; backing off %.2fs before retry (detail=%r)",
-                    provider_label,
-                    safe_url,
-                    location,
-                    backoff,
-                    detail,
-                )
-                await asyncio.sleep(backoff)
-                continue
-
-        cooldown = _set_rate_limit_cooldown(
-            provider_key,
-            retry_after if retry_after is not None else DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
-        )
+    # Only perform a single short inline retry if upstream explicitly sent a tiny Retry-After (<= 2s).
+    # Otherwise enter the centralized cooldown immediately instead of sending extra 429-triggering hits.
+    if retry_after is not None and 0 < retry_after <= MAX_SHORT_RETRY_AFTER_SECONDS:
         logger.warning(
-            "Rate limit exceeded on %s (%s) for location=%r; entering %.0fs cooldown (Retry-After=%r, detail=%r)",
+            "HTTP 429 from %s (%s) for location=%r with Retry-After=%.2fs; waiting once before retry",
             provider_label,
             safe_url,
             location,
-            cooldown,
-            resp.headers.get("Retry-After"),
-            detail,
+            retry_after,
         )
-        raise RateLimitExceededError(
-            provider_label,
-            cooldown,
-            f"{provider_label} rate limit exceeded (HTTP 429). Retry after ~{int(round(cooldown))}s.",
-        )
+        await asyncio.sleep(retry_after)
+        resp = await client.get(url, params=params)
+        if resp.status_code != 429:
+            return resp
+        retry_after = _parse_retry_after(resp.headers.get("Retry-After"))
+        detail = _extract_provider_error_detail(resp)
 
+    cooldown_seconds, cooldown_until = _record_rate_limit_hit(provider_key, retry_after)
+    wait_secs = max(1, int(math.ceil(cooldown_seconds)))
+    logger.warning(
+        "Rate limit exceeded on %s (%s) for location=%r; centralized cooldown=%ss until=%s (Retry-After=%r, detail=%r)",
+        provider_label,
+        safe_url,
+        location,
+        wait_secs,
+        cooldown_until.isoformat(),
+        resp.headers.get("Retry-After"),
+        detail,
+    )
     raise RateLimitExceededError(
         provider_label,
-        DEFAULT_RATE_LIMIT_COOLDOWN_SECONDS,
-        f"{provider_label} rate limit exceeded (HTTP 429).",
+        wait_secs,
+        cooldown_until,
+        f"{provider_label} rate limit exceeded (HTTP 429). Fresh requests paused for {wait_secs}s.",
     )
 
 
@@ -443,6 +508,7 @@ async def _fetch_open_meteo(
         place = await _geocode_open_meteo(client, location, norm_loc)
         if not place:
             logger.info("Open-Meteo geocoding returned no results for location=%r", location)
+            _record_provider_success("open_meteo")
             return (
                 {
                     "available": False,
@@ -475,6 +541,9 @@ async def _fetch_open_meteo(
             payload["cached"] = True
             payload["is_stale"] = False
             payload["cache_age_seconds"] = age
+            payload["cooldown_active"] = False
+            payload["retry_after_seconds"] = None
+            payload["cooldown_until"] = None
             payload["notice"] = f"Cached weather data ({_format_age(age)} old)."
             _store_cached_weather([input_key], payload)
             return payload, []
@@ -496,6 +565,8 @@ async def _fetch_open_meteo(
         )
         weather_resp.raise_for_status()
         w = weather_resp.json()
+
+    _record_provider_success("open_meteo")
 
     current = w.get("current", {})
     daily = w.get("daily", {})
@@ -539,6 +610,7 @@ async def _fetch_open_meteo(
         forecast_rain_max=max_forecast_rain,
     )
 
+    now_utc = datetime.now(timezone.utc)
     logger.info(
         "Fetched live Open-Meteo weather for location=%r resolved=%r temp_c=%.1f",
         location,
@@ -559,10 +631,14 @@ async def _fetch_open_meteo(
         "condition_text": condition,
         "forecast": forecast_days,
         "advisories": advisories,
-        "fetched_at": datetime.now(timezone.utc),
+        "fetched_at": now_utc,
+        "last_successful_at": now_utc,
         "cached": False,
         "is_stale": False,
         "cache_age_seconds": 0,
+        "cooldown_active": False,
+        "retry_after_seconds": None,
+        "cooldown_until": None,
         "notice": None,
     }
     cache_keys = list(dict.fromkeys([input_key, coord_key, resolved_key]))
@@ -595,6 +671,7 @@ async def _fetch_openweather(location: str, norm_loc: str, api_key: str) -> Tupl
             location=location,
         )
         if cur_resp.status_code == 404:
+            _record_provider_success("openweather")
             return (
                 {
                     "available": False,
@@ -617,6 +694,8 @@ async def _fetch_openweather(location: str, norm_loc: str, api_key: str) -> Tupl
         )
         fc_resp.raise_for_status()
         fc = fc_resp.json()
+
+    _record_provider_success("openweather")
 
     temp_c = float(cur["main"]["temp"])
     humidity = float(cur["main"]["humidity"])
@@ -663,6 +742,7 @@ async def _fetch_openweather(location: str, norm_loc: str, api_key: str) -> Tupl
         forecast_rain_max=max_fc_rain,
     )
 
+    now_utc = datetime.now(timezone.utc)
     logger.info(
         "Fetched live OpenWeatherMap weather for location=%r resolved=%r temp_c=%.1f",
         location,
@@ -683,10 +763,14 @@ async def _fetch_openweather(location: str, norm_loc: str, api_key: str) -> Tupl
         "condition_text": condition,
         "forecast": forecast_days,
         "advisories": advisories,
-        "fetched_at": datetime.now(timezone.utc),
+        "fetched_at": now_utc,
+        "last_successful_at": now_utc,
         "cached": False,
         "is_stale": False,
         "cache_age_seconds": 0,
+        "cooldown_active": False,
+        "retry_after_seconds": None,
+        "cooldown_until": None,
         "notice": None,
     }
     keys = [f"openweather:{norm_loc}", f"openweather:{_normalize_location_key(resolved_name)}"]
@@ -702,25 +786,66 @@ def _stale_fallback_or_error(
     provider_label: str,
     location: str,
     reason_message: str,
+    *,
+    cooldown_active: bool = False,
+    retry_after_seconds: Optional[int] = None,
+    cooldown_until: Optional[datetime] = None,
 ) -> dict:
     """Return stale cached weather (clearly marked) if available, otherwise an honest error."""
     cached = _get_cached_weather(candidate_keys, ttl_seconds, stale_max_age_seconds)
+    last_success = _get_last_success_ts(candidate_keys)
+
     if cached is not None:
         payload, _, age = cached
         payload["cached"] = True
         payload["is_stale"] = True
         payload["cache_age_seconds"] = age
+        payload["cooldown_active"] = cooldown_active
+        payload["retry_after_seconds"] = retry_after_seconds
+        payload["cooldown_until"] = cooldown_until
+        payload["last_successful_at"] = payload.get("fetched_at") or last_success
         payload["notice"] = (
             f"Fresh weather data is temporarily unavailable ({reason_message}). "
             f"Showing cached forecast from {_format_age(age)} ago."
         )
         return payload
+
     return {
         "available": False,
         "provider": provider_label,
         "location": location,
         "error_message": reason_message,
+        "last_successful_at": last_success,
+        "cooldown_active": cooldown_active,
+        "retry_after_seconds": retry_after_seconds,
+        "cooldown_until": cooldown_until,
     }
+
+
+def _cooldown_response(
+    candidate_keys: list[str],
+    ttl_seconds: int,
+    stale_max_age_seconds: int,
+    provider_label: str,
+    location: str,
+    cooldown_info: dict,
+) -> dict:
+    retry_secs = cooldown_info["retry_after_seconds"] or 1
+    reason = (
+        f"{provider_label} rate limit cooldown active. "
+        f"Next fresh attempt allowed in {retry_secs}s."
+    )
+    return _stale_fallback_or_error(
+        candidate_keys,
+        ttl_seconds,
+        stale_max_age_seconds,
+        provider_label,
+        location,
+        reason,
+        cooldown_active=True,
+        retry_after_seconds=retry_secs,
+        cooldown_until=cooldown_info["cooldown_until"],
+    )
 
 
 async def _execute_weather_fetch(
@@ -740,20 +865,47 @@ async def _execute_weather_fetch(
             f"{provider_key}:{_coord_cache_key(float(cached_place['latitude']), float(cached_place['longitude']))}"
         )
 
-    cooldown_remaining = _get_rate_limit_remaining(provider_key)
-    if cooldown_remaining > 0:
-        reason = (
-            f"{provider_label} rate limit cooldown active. "
-            f"Fresh updates resume in ~{int(round(cooldown_remaining))}s."
-        )
-        return _stale_fallback_or_error(
+    # 1. Never send upstream requests while cooldown is active
+    cooldown_info = get_cooldown_status(provider_key)
+    if cooldown_info["cooldown_active"]:
+        return _cooldown_response(
             candidate_keys,
             ttl_seconds,
             stale_max_age_seconds,
             provider_label,
             clean_location,
-            reason,
+            cooldown_info,
         )
+
+    # 2. Post-cooldown half-open probe gate: allow only ONE controlled fresh request at a time
+    # across all locations when recovering from an HTTP 429 cooldown.
+    loop_id = id(asyncio.get_running_loop())
+    is_probe_owner = False
+    probe_event: Optional[asyncio.Event] = None
+    wait_event: Optional[asyncio.Event] = None
+
+    with _state_lock:
+        if _needs_cooldown_probe.get(provider_key):
+            existing_probe = _probe_in_flight.get(provider_key)
+            if existing_probe is not None and existing_probe[0] == loop_id and not existing_probe[1].is_set():
+                wait_event = existing_probe[1]
+            else:
+                probe_event = asyncio.Event()
+                _probe_in_flight[provider_key] = (loop_id, probe_event)
+                is_probe_owner = True
+
+    if wait_event is not None:
+        await wait_event.wait()
+        post_probe_cooldown = get_cooldown_status(provider_key)
+        if post_probe_cooldown["cooldown_active"]:
+            return _cooldown_response(
+                candidate_keys,
+                ttl_seconds,
+                stale_max_age_seconds,
+                provider_label,
+                clean_location,
+                post_probe_cooldown,
+            )
 
     try:
         if is_openweather:
@@ -775,6 +927,9 @@ async def _execute_weather_fetch(
             provider_label,
             clean_location,
             str(exc),
+            cooldown_active=True,
+            retry_after_seconds=max(1, int(math.ceil(exc.retry_after_seconds))),
+            cooldown_until=exc.cooldown_until,
         )
     except httpx.TimeoutException:
         logger.warning(
@@ -815,10 +970,17 @@ async def _execute_weather_fetch(
             clean_location,
             f"Unable to reach {provider_label} ({exc.__class__.__name__}). No fabricated data is shown.",
         )
+    finally:
+        if is_probe_owner and probe_event is not None:
+            with _state_lock:
+                current_probe = _probe_in_flight.get(provider_key)
+                if current_probe is not None and current_probe[1] is probe_event:
+                    _probe_in_flight.pop(provider_key, None)
+            probe_event.set()
 
 
 async def get_weather_for_location(location: str) -> dict:
-    """Fetch live weather using server-side TTL cache, request deduplication, and 429 backoff."""
+    """Fetch live weather using server-side TTL cache, centralized cooldown, and request deduplication."""
     settings = get_settings()
     clean_location = (location or "").strip()
     raw_provider = settings.WEATHER_PROVIDER.strip().lower().replace("-", "_")
@@ -866,11 +1028,27 @@ async def get_weather_for_location(location: str) -> dict:
         payload["cached"] = True
         payload["is_stale"] = False
         payload["cache_age_seconds"] = age
+        payload["cooldown_active"] = False
+        payload["retry_after_seconds"] = None
+        payload["cooldown_until"] = None
+        payload["last_successful_at"] = payload.get("fetched_at") or _get_last_success_ts(candidate_keys)
         payload["notice"] = f"Cached weather data ({_format_age(age)} old)."
         logger.debug("Weather cache hit for location=%r age=%ss", clean_location, age)
         return payload
 
-    # 2. Request deduplication: coalesce concurrent fetches for the same normalized location
+    # 2. Centralized cooldown check BEFORE opening any external call
+    cooldown_info = get_cooldown_status(provider_key)
+    if cooldown_info["cooldown_active"]:
+        return _cooldown_response(
+            candidate_keys,
+            ttl_seconds,
+            stale_max_age_seconds,
+            provider_label,
+            clean_location,
+            cooldown_info,
+        )
+
+    # 3. Request deduplication: coalesce concurrent fetches for the same normalized location
     loop_id = id(asyncio.get_running_loop())
     flight_key = (loop_id, f"{provider_key}:{norm_loc}")
     is_owner = False

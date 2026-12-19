@@ -1,7 +1,10 @@
+'use client'
+
 import Image from 'next/image'
 import Link from 'next/link'
-import { CloudOff, Droplets, MapPin, ScanLine, Settings, Sprout, Wind } from 'lucide-react'
+import { Clock, CloudOff, Droplets, MapPin, ScanLine, Settings, Sprout, Wind } from 'lucide-react'
 import type { UserProfile, WeatherResponse } from '@/lib/types'
+import { formatWeatherTimestamp, useCooldownCountdown } from '@/hooks/use-cooldown-countdown'
 import { WeatherIcon, mapConditionText } from '@/components/agri/misc'
 
 interface WelcomeHeroProps {
@@ -27,6 +30,14 @@ export function WelcomeHero({ user, weather, weatherLoading, weatherError }: Wel
   })
 
   const firstName = user.full_name.trim().split(/\s+/)[0] || user.full_name
+  const { isCoolingDown, cooldownExpired, formattedCountdown } = useCooldownCountdown(
+    weather?.cooldown_active,
+    weather?.cooldown_until,
+    weather?.retry_after_seconds,
+  )
+  const lastUpdatedLabel = formatWeatherTimestamp(
+    weather?.last_successful_at || weather?.fetched_at,
+  )
 
   return (
     <section className="relative isolate overflow-hidden rounded-3xl bg-emerald-950 text-white">
@@ -121,6 +132,12 @@ export function WelcomeHero({ user, weather, weatherLoading, weatherError }: Wel
                     {weather.temperature_c !== null ? `${Math.round(weather.temperature_c)}°C` : '—'}
                   </p>
                   <p className="text-sm text-muted-foreground">{weather.condition_text || 'Live conditions'}</p>
+                  {lastUpdatedLabel ? (
+                    <p className="flex items-center gap-1 text-[11px] text-muted-foreground">
+                      <Clock className="size-3" aria-hidden="true" />
+                      Updated {lastUpdatedLabel}
+                    </p>
+                  ) : null}
                 </div>
                 <WeatherIcon
                   condition={mapConditionText(weather.condition_text)}
@@ -129,10 +146,17 @@ export function WelcomeHero({ user, weather, weatherLoading, weatherError }: Wel
                 />
               </div>
 
-              {weather.is_stale && weather.notice ? (
-                <p className="rounded-lg border border-warning/40 bg-warning/15 px-2.5 py-1.5 text-[11px] leading-snug text-warning-foreground">
-                  {weather.notice}
-                </p>
+              {weather.is_stale && (weather.notice || isCoolingDown) ? (
+                <div className="rounded-lg border border-warning/40 bg-warning/15 px-2.5 py-1.5 text-[11px] leading-snug text-warning-foreground">
+                  {weather.notice ? <p>{weather.notice}</p> : null}
+                  {isCoolingDown ? (
+                    <p className="mt-1 font-medium">
+                      Retry available in <span className="font-mono">{formattedCountdown}</span>
+                    </p>
+                  ) : cooldownExpired ? (
+                    <p className="mt-1 font-medium">Cooldown ended — open Weather to refresh.</p>
+                  ) : null}
+                </div>
               ) : null}
 
               <div className="flex flex-wrap gap-4 text-sm">
@@ -188,6 +212,16 @@ export function WelcomeHero({ user, weather, weatherLoading, weatherError }: Wel
                   : weather?.error_message ||
                     'Add your city or district in Profile to fetch real-time forecasts from the weather service.'}
               </p>
+              {lastUpdatedLabel ? (
+                <p className="text-[11px] text-muted-foreground">
+                  Last successful update: {lastUpdatedLabel}
+                </p>
+              ) : null}
+              {isCoolingDown ? (
+                <p className="text-[11px] font-medium text-warning-foreground">
+                  Cooldown active · Next check in <span className="font-mono">{formattedCountdown}</span>
+                </p>
+              ) : null}
               <Link
                 href={user.location ? '/weather' : '/profile'}
                 className="inline-flex h-9 w-fit items-center rounded-lg bg-secondary px-3 text-xs font-semibold text-secondary-foreground transition-colors hover:bg-secondary/80"
